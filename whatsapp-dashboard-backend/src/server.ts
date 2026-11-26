@@ -538,7 +538,6 @@ app.get('/api/orders/real', async (req: AuthedRequest, res: Response) => {
     const [orders]: any = await pool.query(
       `SELECT o.id, o.order_no, o.total_amount, o.delivery_fee, o.status, o.payment_status,
               o.created_at, c.name AS customer_name, c.whatsapp_id
-              o.created_at, c.name AS customer_name, c.whatsapp_id
        FROM orders o JOIN customers c ON c.id = o.customer_id
        WHERE o.merchant_id = ?
        ORDER BY o.created_at DESC LIMIT 100`,
