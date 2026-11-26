@@ -6,7 +6,7 @@
 // Without Razorpay keys, orders confirm exactly as before.
 // ─────────────────────────────────────────────────────────────
 import pool from './db';
-import { Channel, sendText, sendList, sendButtons, sendImage, sendFlow, ListSection } from './wa';
+import { Channel, sendText, sendList, sendButtons, sendImage, sendFlow, ListSection, flowOwnerWaba } from './wa';
 import { createCheckoutForMerchant } from './stripe';
 
 const GREETING = /^(hi|hii+|hello|hey|namaste|namaskar|menu|order|start|catalog|catalogue)\b/i;
@@ -94,7 +94,7 @@ async function setState(customerId: number, state: string, data: BotState) {
 // customer can scan everything at once.
 const CARD_MAX = 20; // keep the message scannable
 
-function menuCard(business: string, groups: { title: string; rows: { name: string; price: number; unit: string }[] }[], total: number) {
+function menuCard(business: string, groups: { title: string; rows: { name: string; price: number; unit: string }[] }[], total: number, note = '') {
   const lines: string[] = [];
   let shown = 0;
   for (const g of groups) {
@@ -112,6 +112,7 @@ function menuCard(business: string, groups: { title: string; rows: { name: strin
   const more = total > shown ? `\n\n_...and ${total - shown} more_` : '';
   return `\ud83d\udecd\ufe0f *${business}*\n_Our price list_\n\n` +
          '```' + lines.join('\n') + '```' + more +
+         (note ? `\n\n${note}` : '') +
          `\n\nTap *View products* below to order \ud83d\udc47`;
 }
 
@@ -187,7 +188,8 @@ async function sendCatalog(ctx: BotContext, page = 1) {
       if (src) groups[groups.length - 1].rows.push({ name: src.name, price: Number(src.price), unit: src.unit });
     }
     try {
-      const cardText = menuCard(business, groups, entries.length);
+      const note = rulesNote(await getOrderRules(ctx.merchantId));
+      const cardText = menuCard(business, groups, entries.length, note);
       const cardWamid = await sendText(ctx.channel, ctx.customerPhone, cardText);
       await ctx.logOutbound('[Price list sent]', cardWamid);
     } catch (e: any) {
@@ -223,11 +225,89 @@ function padRow(label: string, amount: string) {
 }
 
 // A monospace receipt block: aligned item lines, rule, total.
-function receipt(cart: CartItem[], totalLabel = 'TOTAL') {
+// When the shop charges delivery, Subtotal and Delivery lines sit
+// above the total so the customer sees exactly what they pay for.
+function receipt(cart: CartItem[], totalLabel = 'TOTAL', price?: BasketPrice) {
   const rows = cart.map(c => padRow(`${c.qty} x ${c.name}`, money(c.qty * c.price)));
   const rule = '-'.repeat(W);
-  const tot = padRow(totalLabel, money(cartTotal(cart)));
-  return '```' + rows.join('\n') + '\n' + rule + '\n' + tot + '```';
+  const extra: string[] = [];
+  if (price && (price.delivery > 0 || price.freeDelivery)) {
+    extra.push(padRow('Subtotal', money(price.subtotal)));
+    extra.push(padRow('Delivery', price.freeDelivery ? 'FREE' : money(price.delivery)));
+  }
+  const tot = padRow(totalLabel, money(price ? price.total : cartTotal(cart)));
+  return '```' + rows.join('\n') + '\n' + rule + '\n' + [...extra, tot].join('\n') + '```';
+}
+
+// ── minimum order + delivery charge ─────────────────────────
+// Each merchant sets these in Settings. 0 / blank means "off", and
+// that's the default, so nobody's bot changes until they choose to.
+// Sums are done in whole pence: 0.1 + 0.2 isn't 0.3 in floating
+// point, and "add £0.00 more" is not a message to send a customer.
+type OrderRules = { min_order: number; delivery_fee: number; free_over: number | null };
+const NO_RULES: OrderRules = { min_order: 0, delivery_fee: 0, free_over: null };
+
+async function getOrderRules(merchantId: number): Promise<OrderRules> {
+  try {
+    const [rows]: any = await pool.query(
+      'SELECT min_order_value, delivery_fee, free_delivery_over FROM merchants WHERE id = ?',
+      [merchantId]
+    );
+    if (!rows.length) return NO_RULES;
+    const r = rows[0];
+    return {
+      min_order: Number(r.min_order_value) || 0,
+      delivery_fee: Number(r.delivery_fee) || 0,
+      free_over: Number(r.free_delivery_over) > 0 ? Number(r.free_delivery_over) : null,
+    };
+  } catch (e: any) {
+    // Missing columns = migrate_v8 hasn't run. Keep taking orders the
+    // old way rather than failing the customer.
+    console.error('\u26a0\ufe0f Order rules unavailable (has migrate_v8 run?):', e.message);
+    return NO_RULES;
+  }
+}
+
+const pence = (n: number) => Math.round(Number(n || 0) * 100);
+
+type BasketPrice = {
+  subtotal: number;       // items only, £
+  delivery: number;       // £ charged for delivery (0 when free or off)
+  total: number;          // what the customer pays, £
+  meetsMinimum: boolean;
+  shortfall: number;      // £ still needed to reach the minimum
+  freeDelivery: boolean;  // delivery waived because of the threshold
+  toFreeDelivery: number; // £ more that would make delivery free (0 = n/a)
+};
+
+export function priceBasket(cart: CartItem[], rules: OrderRules): BasketPrice {
+  const sub = cart.reduce((s, c) => s + pence(c.price) * c.qty, 0);
+  const min = pence(rules.min_order);
+  const fee = pence(rules.delivery_fee);
+  const freeAt = rules.free_over ? pence(rules.free_over) : 0;
+  const freeDelivery = fee > 0 && freeAt > 0 && sub >= freeAt;
+  const delivery = freeDelivery ? 0 : fee;
+  return {
+    subtotal: sub / 100,
+    delivery: delivery / 100,
+    total: (sub + delivery) / 100,
+    meetsMinimum: sub >= min,
+    shortfall: Math.max(0, min - sub) / 100,
+    freeDelivery,
+    toFreeDelivery: fee > 0 && freeAt > 0 && !freeDelivery ? (freeAt - sub) / 100 : 0,
+  };
+}
+
+// The line under the price list — nobody should meet the minimum
+// for the first time at the checkout.
+function rulesNote(r: OrderRules) {
+  const bits: string[] = [];
+  if (r.min_order > 0) bits.push(`Minimum order ${money(r.min_order)}`);
+  if (r.delivery_fee > 0) {
+    bits.push(`Delivery ${money(r.delivery_fee)}` + (r.free_over ? ` (free over ${money(r.free_over)})` : ''));
+  }
+  if (!bits.length) return '';
+  return (r.delivery_fee > 0 ? '\ud83d\ude9a ' : '\ud83e\uddfa ') + bits.join(' \u00B7 ');
 }
 
 // Plain one-line summary for the dashboard chat log
@@ -239,6 +319,12 @@ const FLOW_MAX = 20; // CheckboxGroup limit
 
 async function sendFlowMenu(ctx: BotContext): Promise<boolean> {
   if (!FLOW_ID) return false;
+
+  // The form belongs to the WhatsApp account it was built in, and Meta
+  // refuses it from any other account's number (#131009). Shops in any
+  // other account go straight to the product list, with no failed call.
+  const owner = await flowOwnerWaba(FLOW_ID);
+  if (!owner || String(ctx.channel.waba_id || '') !== owner) return false;
 
   const [rows]: any = await pool.query(
     `SELECT p.id, p.name, p.unit, p.price, par.name AS parent_name
@@ -268,7 +354,9 @@ async function sendFlowMenu(ctx: BotContext): Promise<boolean> {
       flowId: FLOW_ID,
       flowToken: `c${ctx.customerId}-${Date.now()}`,
       header: business,
-      body: 'Tick everything you need, then tap Continue. We\u2019ll ask how many of each.',
+      // plus the shop's minimum order / delivery line, when it has one
+      body: ['Tick everything you need, then tap Continue. We\u2019ll ask how many of each.',
+             rulesNote(await getOrderRules(ctx.merchantId))].filter(Boolean).join('\n\n'),
       footer: 'Choose as many as you like',
       cta: 'Start order',
       screen: FLOW_SCREEN,
@@ -306,21 +394,47 @@ function cartLines(cart: CartItem[]) {
   return cart.map(c => `${c.qty} x ${c.name} ${money(c.qty * c.price)}`).join(', ');
 }
 
-async function sendCartReview(ctx: BotContext, data: BotState) {
+async function sendCartReview(ctx: BotContext, data: BotState, known?: OrderRules) {
+  const rules = known || await getOrderRules(ctx.merchantId);
+  const price = priceBasket(data.cart, rules);
+
+  // Below the shop's minimum there is no Place order button at all,
+  // just how much more to add. (cart_confirm checks again by itself:
+  // an older basket message still has its button.)
+  if (!price.meetsMinimum) {
+    // Items only: delivery doesn't count towards the minimum, so it
+    // stays off this message and "add £X more" is easy to follow.
+    const fee = rules.delivery_fee > 0;
+    const body =
+      `\ud83e\uddfa *Your basket*\n\n` +
+      receipt(data.cart, fee ? 'SUBTOTAL' : 'TOTAL') +
+      `\n\nOur minimum order is *${money(rules.min_order)}*${fee ? ' before delivery' : ''}. ` +
+      `Add *${money(price.shortfall)}* more to place your order.`;
+    const wamid = await sendButtons(ctx.channel, ctx.customerPhone, body, [
+      { id: 'cart_add', title: 'Add more' },
+      { id: 'cart_cancel', title: 'Cancel' },
+    ]);
+    await ctx.logOutbound(`[Basket] ${cartLines(data.cart)} - ${money(price.subtotal)}, under the ${money(rules.min_order)} minimum`, wamid);
+    return;
+  }
+
   const body =
     `\ud83e\uddfa *Your basket*\n\n` +
-    receipt(data.cart) +
+    receipt(data.cart, 'TOTAL', price) +
+    (price.toFreeDelivery > 0 ? `\n\n\ud83d\ude9a Add ${money(price.toFreeDelivery)} more for *free delivery*.` : '') +
     `\n\nReady to place the order?`;
   const wamid = await sendButtons(ctx.channel, ctx.customerPhone, body, [
     { id: 'cart_add', title: 'Add more' },
     { id: 'cart_confirm', title: 'Place order' },
     { id: 'cart_cancel', title: 'Cancel' },
   ]);
-  await ctx.logOutbound(`[Basket] ${cartLines(data.cart)} - total ${money(cartTotal(data.cart))}`, wamid);
+  const incl = price.delivery > 0 ? ` incl. ${money(price.delivery)} delivery` : '';
+  await ctx.logOutbound(`[Basket] ${cartLines(data.cart)} - total ${money(price.total)}${incl}`, wamid);
 }
 
-async function createOrder(ctx: BotContext, data: BotState) {
-  const total = cartTotal(data.cart);
+async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules) {
+  const price = priceBasket(data.cart, rules);
+  const total = price.total; // items + delivery: what the customer pays
   const orderNo = `WZ${ctx.merchantId}-${Date.now().toString(36).toUpperCase()}`;
 
   const [orderResult]: any = await pool.query(
@@ -330,6 +444,12 @@ async function createOrder(ctx: BotContext, data: BotState) {
   );
   const orderId = orderResult.insertId;
 
+  // Its own statement on purpose: with no delivery charge it never
+  // runs, so ordering keeps working on a database without migrate_v8.
+  if (price.delivery > 0) {
+    await pool.query('UPDATE orders SET delivery_fee = ? WHERE id = ?', [price.delivery, orderId]);
+  }
+
   for (const item of data.cart) {
     await pool.query(
       `INSERT INTO order_items (order_id, product_id, name_snap, qty, unit_price, line_total)
@@ -338,10 +458,12 @@ async function createOrder(ctx: BotContext, data: BotState) {
     );
   }
 
-  // ── Payment link (Razorpay) — sent when keys are configured ──
+  // ── Payment link (Stripe) — delivery is its own line at checkout ──
+  const payItems = data.cart.map(c => ({ name: c.name, qty: c.qty, price: c.price }));
+  if (price.delivery > 0) payItems.push({ name: 'Delivery', qty: 1, price: price.delivery });
   const link = await createCheckoutForMerchant(ctx.merchantId, {
     orderNo, orderId,
-    items: data.cart.map(c => ({ name: c.name, qty: c.qty, price: c.price })),
+    items: payItems,
     customerPhone: ctx.customerPhone,
   });
 
@@ -350,13 +472,13 @@ async function createOrder(ctx: BotContext, data: BotState) {
     await pool.query('UPDATE orders SET payment_ref = ? WHERE id = ?', [link.id, orderId]);
     confirmText =
       `\ud83e\uddfe *Order ${orderNo}*\n\n` +
-      receipt(data.cart, 'TO PAY') +
+      receipt(data.cart, 'TO PAY', price) +
       `\n\n\ud83d\udcb3 *Pay securely here*\n${link.url}\n\n` +
       `Your order is confirmed the moment payment clears.`;
   } else {
     confirmText =
       `\u2705 *Order confirmed*\n\nOrder no: *${orderNo}*\n\n` +
-      receipt(data.cart) +
+      receipt(data.cart, 'TOTAL', price) +
       `\n\nWe\u2019ll keep you posted as it\u2019s prepared. Thank you!`;
   }
 
@@ -366,12 +488,14 @@ async function createOrder(ctx: BotContext, data: BotState) {
   // Tell the merchant's dashboard, instantly.
   ctx.emit('order:new', {
     id: orderId, order_no: orderNo, customer_id: ctx.customerId,
-    total_amount: total, status: 'received', payment_status: 'unpaid',
+    total_amount: total, delivery_fee: price.delivery,
+    status: 'received', payment_status: 'unpaid',
     payment_link: link?.url || null,
     items: data.cart,
   });
 
-  console.log(`\ud83e\uddfe [merchant ${ctx.merchantId}] ORDER ${orderNo} \u2014 ${money(total)} (${data.cart.length} items)${link ? ' + payment link' : ''}`);
+  const incl = price.delivery > 0 ? ` incl. ${money(price.delivery)} delivery` : '';
+  console.log(`\ud83e\uddfe [merchant ${ctx.merchantId}] ORDER ${orderNo} \u2014 ${money(total)}${incl} (${data.cart.length} items)${link ? ' + payment link' : ''}`);
 }
 
 // ── entry point: true = bot handled it, false = ordinary chat ─
@@ -509,7 +633,15 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
           await sendCatalog(ctx);
           return true;
         }
-        await createOrder(ctx, data);
+        // Checked here too, not only when the buttons were drawn: an old
+        // basket message keeps its Place order button, and the shop may
+        // have raised its minimum since.
+        const rules = await getOrderRules(ctx.merchantId);
+        if (!priceBasket(data.cart, rules).meetsMinimum) {
+          await sendCartReview(ctx, data, rules);
+          return true;
+        }
+        await createOrder(ctx, data, rules);
         await setState(ctx.customerId, 'IDLE', { cart: [], pending: null, queue: [] });
         return true;
       }

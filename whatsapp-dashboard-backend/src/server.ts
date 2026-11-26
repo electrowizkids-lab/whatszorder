@@ -18,7 +18,7 @@ import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import pool, { testDbConnection } from './db';
 import { authRouter, requireAuth, AuthedRequest } from './auth';
-import { channelByPhoneNumberId, channelByMerchantId, sendText, Channel } from './wa';
+import { channelByPhoneNumberId, channelByMerchantId, sendText, Channel, platformNumberDigits } from './wa';
 import { handleIncomingMessage, pauseBot } from './bot';
 import { handlePartnerAdded, handleAccountUpdateOther, onboardingConfigProblems } from './onboarding';
 import { verifyStripeEvent, webhookSecretForOrder, saveStripeAccount, getStripeAccount } from './stripe';
@@ -296,6 +296,14 @@ app.post('/webhook', async (req: Request, res: Response) => {
 
     // The bot understands text + interactive; other types are chat-only
     const customerPhone = message.from;
+
+    // Yanvio's own login codes arrive on merchants' numbers too: a merchant
+    // logs in with his business number. That isn't a customer or a chat, so
+    // stop here before anything is saved. His WhatsApp app still shows it.
+    if (customerPhone === await platformNumberDigits()) {
+      console.log(`🔑 [merchant ${merchantId}] login code from Yanvio's own number, not saved as a chat`);
+      return;
+    }
     const contact = changeValue.contacts?.[0];
     const customerName = contact?.profile?.name || 'Unknown Customer';
     const inboundText = displayText(message);
@@ -528,7 +536,8 @@ app.get('/api/orders', async (req: AuthedRequest, res: Response) => {
 app.get('/api/orders/real', async (req: AuthedRequest, res: Response) => {
   try {
     const [orders]: any = await pool.query(
-      `SELECT o.id, o.order_no, o.total_amount, o.status, o.payment_status,
+      `SELECT o.id, o.order_no, o.total_amount, o.delivery_fee, o.status, o.payment_status,
+              o.created_at, c.name AS customer_name, c.whatsapp_id
               o.created_at, c.name AS customer_name, c.whatsapp_id
        FROM orders o JOIN customers c ON c.id = o.customer_id
        WHERE o.merchant_id = ?
@@ -688,6 +697,65 @@ app.delete('/api/products/:id', async (req: AuthedRequest, res: Response) => {
   } catch (e) {
     console.error('Error deleting product:', e);
     res.status(500).json({ error: 'Failed to delete product' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────
+// ORDER RULES — minimum order + delivery charge (per merchant)
+// 0 or blank switches a rule off. The bot reads these on every
+// basket, so a change applies to the very next customer.
+// ─────────────────────────────────────────────────────────────
+const RULE_MAX = 10000; // £ — anything bigger is a typo
+
+// '' / null → null (rule off); a sensible amount → pounds to the
+// penny; anything else → NaN, which the route turns into a 400.
+function poundsOrNull(v: any): number | null {
+  if (v === null || v === undefined || String(v).trim() === '') return null;
+  const n = Number(String(v).replace(/[£,\s]/g, ''));
+  if (!Number.isFinite(n) || n < 0 || n > RULE_MAX) return NaN;
+  return Math.round(n * 100) / 100;
+}
+
+function rulesJson(r: any) {
+  return {
+    min_order_value: Number(r?.min_order_value) || 0,
+    delivery_fee: Number(r?.delivery_fee) || 0,
+    free_delivery_over: Number(r?.free_delivery_over) > 0 ? Number(r.free_delivery_over) : null,
+  };
+}
+
+app.get('/api/order-rules', async (req: AuthedRequest, res: Response) => {
+  try {
+    const [rows]: any = await pool.query(
+      'SELECT min_order_value, delivery_fee, free_delivery_over FROM merchants WHERE id = ?',
+      [req.merchantId]
+    );
+    res.json(rulesJson(rows[0]));
+  } catch (e: any) {
+    console.error('Error fetching order rules:', e.message);
+    res.status(500).json({ error: 'Failed to fetch order rules' });
+  }
+});
+
+app.put('/api/order-rules', async (req: AuthedRequest, res: Response) => {
+  const min = poundsOrNull(req.body?.min_order_value);
+  const fee = poundsOrNull(req.body?.delivery_fee);
+  const free = poundsOrNull(req.body?.free_delivery_over);
+  if ([min, fee, free].some(v => Number.isNaN(v))) {
+    return res.status(400).json({ error: `Please use amounts between £0 and £${RULE_MAX.toLocaleString('en-GB')}.` });
+  }
+  try {
+    await pool.query(
+      'UPDATE merchants SET min_order_value = ?, delivery_fee = ?, free_delivery_over = ? WHERE id = ?',
+      [min || 0, fee || 0, free || null, req.merchantId]
+    );
+    const saved = rulesJson({ min_order_value: min, delivery_fee: fee, free_delivery_over: free });
+    const freeTxt = saved.free_delivery_over ? `, free over £${saved.free_delivery_over.toFixed(2)}` : '';
+    console.log(`\ud83e\uddfe [merchant ${req.merchantId}] order rules: minimum £${saved.min_order_value.toFixed(2)}, delivery £${saved.delivery_fee.toFixed(2)}${freeTxt}`);
+    res.json({ success: true, ...saved });
+  } catch (e: any) {
+    console.error('Error saving order rules:', e.message);
+    res.status(500).json({ error: 'Failed to save order rules' });
   }
 });
 

@@ -19,6 +19,8 @@ import {
   TrendingUp, Inbox, ChevronRight, Circle, ImagePlus,
 } from 'lucide-react';
 import { io } from 'socket.io-client';
+import Landing from './Landing';
+import OrderRules from './OrderRules';
 
 const API = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 
@@ -55,7 +57,18 @@ const CSS = `
 }
 
 *{box-sizing:border-box;margin:0}
-html,body{overflow-x:hidden;max-width:100%}
+/* overflow-x:clip behaves like hidden but does NOT create a scroll
+   container, which is what breaks momentum scrolling on iOS. The hidden
+   value stays first as a fallback for browsers without clip support. */
+html,body{overflow-x:hidden;overflow-x:clip;max-width:100%}
+/* Long unbreakable strings — URLs, Stripe keys, order numbers — are all
+   .mono, so this is the one place that needs to allow a mid-word break.
+   Short strings are untouched: anywhere only breaks when it must. */
+.mono{overflow-wrap:anywhere}
+/* Grid and flex children default to min-width:auto and refuse to shrink
+   below their content. Every one of these is a layout wrapper, never the
+   thing being measured. */
+.page>div,.page>div>div,.card{min-width:0}
 body{background:var(--paper)}
 .yv{font-family:'Inter Tight',system-ui,sans-serif;color:var(--ink);background:var(--paper);
   -webkit-font-smoothing:antialiased}
@@ -77,9 +90,12 @@ body{background:var(--paper)}
   background-size:760px 100%;animation:shim 1.3s infinite linear;border-radius:8px}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 
-.shell{display:flex;min-height:100vh}
+/* 100vh on iOS is the viewport WITH the URL bar collapsed, so it is taller
+   than what you can actually see. dvh tracks the real visible area. */
+.shell{display:flex;min-height:100vh;min-height:100dvh}
 .rail{width:248px;flex-shrink:0;background:var(--card);border-right:1px solid var(--line);
-  display:flex;flex-direction:column;padding:18px 12px;position:sticky;top:0;height:100vh}
+  display:flex;flex-direction:column;padding:18px 12px;position:sticky;top:0;
+  height:100vh;height:100dvh}
 .brand{display:flex;align-items:center;gap:9px;padding:4px 8px 18px}
 .mark{width:30px;height:30px;border-radius:9px;background:var(--ink);color:var(--card);
   display:grid;place-items:center;font-size:15px;flex-shrink:0}
@@ -390,6 +406,9 @@ function Docket({ o, onAdvance, demo }) {
             <span className="mono">{gbp(it.line_total)}</span>
           </div>
         ))}
+        {Number(o.delivery_fee) > 0 && (
+          <div className="row"><span>Delivery</span><span className="mono">{gbp(o.delivery_fee)}</span></div>
+        )}
       </div>
       <div className="total"><span>Total</span><span className="mono">{gbp(o.total_amount)}</span></div>
       <div className="dfoot">
@@ -433,7 +452,7 @@ const SITE_NAV = [
   ['clients', 'Clients'], ['contact', 'Contact'],
 ];
 
-function Landing({ onLogin }) {
+function LandingOld({ onLogin }) {
   const [page, setPage] = useState('home');
   const [menu, setMenu] = useState(false);
   const [stuck, setStuck] = useState(false);
@@ -441,7 +460,7 @@ function Landing({ onLogin }) {
   useEffect(() => {
     const fromHash = () => {
       const h = (window.location.hash || '').replace('#', '');
-      if (h === 'privacy' || h === 'terms') setPage(h);
+      if (['privacy', 'terms', 'connected', 'connect-failed'].includes(h)) setPage(h);
     };
     fromHash();
     window.addEventListener('hashchange', fromHash);
@@ -738,7 +757,8 @@ function Landing({ onLogin }) {
             <div className="phead">
               <h1 className="dsp">{
                 { about: 'About us', services: 'Our services', clients: 'Our clients',
-                  contact: 'Contact us', privacy: 'Privacy Policy', terms: 'Terms of Service' }[page]
+                  contact: 'Contact us', privacy: 'Privacy Policy', terms: 'Terms of Service',
+                  connected: "You're connected", 'connect-failed': "That didn't finish" }[page]
               }</h1>
               <p className="kk">{
                 {
@@ -748,6 +768,8 @@ function Landing({ onLogin }) {
                   contact: "We'd love to hear from you",
                   privacy: 'How Yanvio handles personal data',
                   terms: 'The agreement between you and YANVIO LTD',
+                  connected: 'Your WhatsApp is linked to Yanvio — here is what happens next',
+                  'connect-failed': 'Nothing was changed on your WhatsApp account',
                 }[page]
               }</p>
             </div>
@@ -762,6 +784,8 @@ function Landing({ onLogin }) {
         {page === 'clients' && <ClientsPage go={go} />}
         {page === 'contact' && <ContactPage />}
         {page === 'privacy' && <PrivacyPage />}
+        {page === 'connected' && <ConnectedPage go={go} />}
+        {page === 'connect-failed' && <ConnectFailedPage go={go} />}
       </div>
 
       <div className="w">
@@ -1231,6 +1255,90 @@ function PrivacyPage() {
   );
 }
 
+/* ═══════════════════════════════════════════════════════════
+   ARRIVAL — where a merchant lands after Embedded Signup
+   The account is created by the PARTNER_ADDED webhook, which can
+   land a moment after the browser redirect. That gap is why this
+   page says "give it a minute" rather than sending them straight
+   to a login that might not know them yet.
+   ═══════════════════════════════════════════════════════════ */
+function ConnectedPage({ go }) {
+  const step = (n, title, body) => (
+    <div style={{ display: 'flex', gap: 15, alignItems: 'flex-start', padding: '17px 0',
+                  borderTop: '1px solid var(--line)' }}>
+      <div style={{ width: 27, height: 27, borderRadius: '50%', flexShrink: 0,
+                    background: 'var(--green)', color: '#fff', display: 'grid',
+                    placeItems: 'center', fontSize: 13, fontWeight: 700 }}>{n}</div>
+      <div>
+        <div style={{ fontWeight: 700, fontSize: 15.5, marginBottom: 4 }}>{title}</div>
+        <div style={{ fontSize: 14.5, lineHeight: 1.65, color: 'var(--ink-2)' }}>{body}</div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div style={{ padding: '38px 0 60px', maxWidth: 680 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 13, marginBottom: 10 }}>
+        <div style={{ width: 42, height: 42, borderRadius: '50%', background: 'var(--moss-soft)',
+                      display: 'grid', placeItems: 'center', fontSize: 21, color: 'var(--moss)' }}>✓</div>
+        <div style={{ fontSize: 19, fontWeight: 700 }}>WhatsApp connected</div>
+      </div>
+
+      <p style={{ fontSize: 16, lineHeight: 1.7, color: 'var(--ink-2)', marginBottom: 26 }}>
+        Your WhatsApp Business account is now linked to Yanvio. Nothing on your phone
+        has changed — carry on using WhatsApp exactly as you do today. Yanvio simply
+        works alongside you, and steps back whenever you answer a customer yourself.
+      </p>
+
+      {step(1, 'Log in with the number you just connected',
+        'Not your personal number — the business number your customers already message. We send a 6-digit code to it.')}
+      {step(2, 'Add what you sell',
+        'Three or four items is plenty to begin with. This becomes the list your customers tap through inside WhatsApp.')}
+      {step(3, 'Connect your Stripe account',
+        'Payments go straight from your customer to your own bank. Yanvio never holds your money at any point.')}
+      {step(4, 'Send yourself a test order',
+        'Message your own business number, type menu, and walk through it the way a customer would. Takes two minutes and tells you everything.')}
+
+      <div style={{ marginTop: 30, display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+        <button className="btn" onClick={() => { go('home'); setTimeout(() => { window.location.hash = 'login'; }, 60); }}>
+          Log in to Yanvio
+        </button>
+        <span style={{ fontSize: 13.5, color: 'var(--ink-faint)' }}>
+          Just finished signing up? Give it a minute before logging in.
+        </span>
+      </div>
+
+      <div style={{ marginTop: 30, padding: '15px 17px', background: 'var(--amber-soft)',
+                    borderRadius: 11, fontSize: 14, lineHeight: 1.65, color: 'var(--ink-2)' }}>
+        <b style={{ color: 'var(--ink)' }}>If login says it doesn't recognise your number</b>, your
+        account is probably still being set up — wait a minute and try again. If it still
+        won't have you, email <a href="mailto:info@yanvio.com" style={{ color: 'var(--green-2)', fontWeight: 600 }}>info@yanvio.com</a> and
+        we'll sort it out.
+      </div>
+    </div>
+  );
+}
+
+function ConnectFailedPage({ go }) {
+  return (
+    <div style={{ padding: '38px 0 60px', maxWidth: 620 }}>
+      <p style={{ fontSize: 16, lineHeight: 1.7, color: 'var(--ink-2)' }}>
+        The connection didn't complete. Nothing has changed on your WhatsApp
+        account and nothing has been charged — you can simply start again.
+      </p>
+      <p style={{ fontSize: 16, lineHeight: 1.7, color: 'var(--ink-2)', marginTop: 16 }}>
+        This usually means the window was closed partway through, or a permission
+        wasn't granted. If it happens twice, send us the time it happened and we'll
+        look at our side.
+      </p>
+      <div style={{ marginTop: 26, display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+        <button className="btn" onClick={() => go('contact')}>Contact us</button>
+        <button className="chip" onClick={() => go('home')}>Back to home</button>
+      </div>
+    </div>
+  );
+}
+
 function ContactPage() {
   const [f, setF] = useState({ name: '', phone: '', email: '', msg: '' });
   const send = () => {
@@ -1423,6 +1531,85 @@ function Palette({ open, close, actions }) {
 }
 
 /* ═══════════════════════════════════════════════════════════
+   SETUP GUIDE — shown until the merchant has taken a live order
+   A new merchant's dashboard is four zeros and an empty list.
+   Nothing in that tells them products come first, then Stripe,
+   then a test order. This does, and then removes itself for good.
+   ═══════════════════════════════════════════════════════════ */
+function SetupGuide({ products, pay, orders, channel, go, onDismiss }) {
+  const steps = [
+    {
+      done: products.length > 0,
+      title: 'Add what you sell',
+      body: 'This becomes the list your customers tap through inside WhatsApp. Three or four items is enough to start.',
+      cta: 'Open Products', act: () => go('products'),
+    },
+    {
+      done: Boolean(pay?.connected),
+      title: 'Connect your Stripe account',
+      body: 'Payments go straight from your customer to your own bank. Yanvio never holds your money.',
+      cta: 'Open Settings', act: () => go('settings'),
+    },
+    {
+      done: orders.length > 0,
+      title: 'Send yourself a test order',
+      body: channel?.display_number
+        ? <>Message <b className="mono">{channel.display_number}</b> from your own phone and type <b>menu</b>. Walk it through as a customer would.</>
+        : <>Message your Yanvio number and type <b>menu</b>, the way a customer would.</>,
+      cta: null, act: null,
+    },
+  ];
+  const done = steps.filter(s => s.done).length;
+
+  return (
+    <div className="card lift" style={{ padding: '20px 22px', marginBottom: 18 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 4 }}>
+        <div className="dsp" style={{ fontSize: 16.5 }}>Get set up</div>
+        <span className="chip" style={{ cursor: 'default' }}>
+          <span className="mono">{done} of {steps.length}</span>
+        </span>
+        <button
+          onClick={onDismiss}
+          style={{ marginLeft: 'auto', background: 'none', border: 'none', cursor: 'pointer',
+                   color: 'var(--faint)', fontSize: 13, padding: '4px 6px' }}
+          title="Hide this"
+        >Hide</button>
+      </div>
+      <div style={{ fontSize: 13.5, color: 'var(--muted)', marginBottom: 6 }}>
+        Three things stand between you and your first order.
+      </div>
+
+      {steps.map((s, i) => (
+        <div key={i} style={{ display: 'flex', gap: 14, alignItems: 'flex-start',
+                              padding: '15px 0', borderTop: '1px solid var(--line)' }}>
+          <div style={{
+            width: 24, height: 24, borderRadius: '50%', flexShrink: 0, marginTop: 1,
+            display: 'grid', placeItems: 'center', fontSize: 12, fontWeight: 700,
+            background: s.done ? 'var(--moss)' : 'var(--line-soft)',
+            color: s.done ? '#fff' : 'var(--muted)',
+          }}>{s.done ? '✓' : i + 1}</div>
+
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{
+              fontWeight: 650, fontSize: 14.5, marginBottom: 3,
+              color: s.done ? 'var(--faint)' : 'var(--ink)',
+              textDecoration: s.done ? 'line-through' : 'none',
+            }}>{s.title}</div>
+            {!s.done && (
+              <div style={{ fontSize: 13.5, lineHeight: 1.6, color: 'var(--muted)' }}>{s.body}</div>
+            )}
+          </div>
+
+          {!s.done && s.cta && (
+            <button className="chip" onClick={s.act} style={{ flexShrink: 0 }}>{s.cta}</button>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════
    DASHBOARD
    ═══════════════════════════════════════════════════════════ */
 function Dashboard({ token, merchant, onLogout }) {
@@ -1438,6 +1625,7 @@ function Dashboard({ token, merchant, onLogout }) {
   const [loading, setLoading] = useState(true);
   const [offline, setOffline] = useState(false);
   const [toast, setToast] = useState(null);
+  const [setupHidden, setSetupHidden] = useState(() => store.get('yv_setup_hidden') === '1');
 
   const [oFilter, setOFilter] = useState('all');
   const [oQuery, setOQuery] = useState('');
@@ -1675,6 +1863,11 @@ function Dashboard({ token, merchant, onLogout }) {
   const biz = me?.merchant?.business_name || merchant?.business_name || 'Your business';
   const channel = me?.channel || null;
 
+  // Disappears for good once a real order has come through — at that
+  // point the dashboard speaks for itself.
+  const setupDone = products.length > 0 && Boolean(pay?.connected) && orders.length > 0;
+  const showSetup = !loading && !setupHidden && !setupDone;
+
   const cmdActions = [
     ...NAV.map(n => ({ label: `Go to ${n.label}`, icon: n.icon, run: () => setView(n.id) })),
     { label: dark ? 'Switch to light theme' : 'Switch to dark theme', icon: dark ? Sun : Moon, run: () => setDark(!dark) },
@@ -1728,6 +1921,13 @@ function Dashboard({ token, merchant, onLogout }) {
           {/* ═══ ORDERS ═══ */}
           {view === 'orders' && (
             <>
+              {showSetup && (
+                <SetupGuide
+                  products={products} pay={pay} orders={orders} channel={channel}
+                  go={setView}
+                  onDismiss={() => { store.set('yv_setup_hidden', '1'); setSetupHidden(true); }}
+                />
+              )}
               <div className="kpis">
                 <div className="kpi hero lift">
                   <div className="lab">Taken today</div>
@@ -2077,11 +2277,13 @@ function Dashboard({ token, merchant, onLogout }) {
                       {payBusy ? 'Checking with Stripe…' : 'Connect Stripe'}
                     </button>
                     <p style={{ fontSize: 12.5, color: 'var(--faint)', marginTop: 11, lineHeight: 1.6 }}>
-                      Find your key in Stripe: Developers → API keys. Create the webhook first (URL <span className="mono">{API}/webhook/stripe</span>, event <span className="mono">checkout.session.completed</span>) to get the signing secret. Both are encrypted and never shown again.
+                      Find your key in Stripe: Developers → API keys. Create the webhook first (URL <span className="mono" style={{ wordBreak: 'break-all' }}>{API}/webhook/stripe</span>, event <span className="mono">checkout.session.completed</span>) to get the signing secret. Both are encrypted and never shown again.
                     </p>
                   </>
                 )}
               </div>
+
+              <OrderRules api={API} authFetch={authFetch} />
 
               <div className="card lift" style={{ padding: 20, animationDelay: '.1s' }}>
                 <div className="dsp" style={{ fontSize: 16 }}>Appearance</div>

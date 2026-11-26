@@ -10,6 +10,7 @@ export type Channel = {
   phone_number_id: string;
   access_token: string | null;
   display_number: string | null;
+  waba_id?: string | null;  // the WhatsApp account this number belongs to
 };
 
 // Which merchant owns this WhatsApp number? (multi-tenant routing)
@@ -27,6 +28,56 @@ export async function channelByMerchantId(merchantId: number): Promise<Channel |
     [merchantId, 'active']
   );
   return rows.length ? rows[0] : null;
+}
+
+// ── Two facts about Yanvio's own WhatsApp account ───────────
+// Asked from Meta with the platform token and kept in memory. A failed
+// lookup returns null (callers then behave exactly as before) and is
+// tried again after 10 minutes.
+const LOOKUP_RETRY_MS = 10 * 60 * 1000;
+const lookups = new Map<string, { value: string | null; at: number }>();
+
+async function remembered(what: string, key: string, ask: () => Promise<string | null>): Promise<string | null> {
+  const hit = lookups.get(key);
+  if (hit && (hit.value !== null || Date.now() - hit.at < LOOKUP_RETRY_MS)) return hit.value;
+  let value: string | null = null;
+  try {
+    value = await ask();
+  } catch (e: any) {
+    console.warn(`⚠️  Couldn't ask Meta for ${what}: ${e.response?.data?.error?.message || e.message}`);
+  }
+  lookups.set(key, { value, at: Date.now() });
+  return value;
+}
+
+function askMeta(id: string, fields: string) {
+  return axios.get(`https://graph.facebook.com/v21.0/${id}`, {
+    params: { fields },
+    headers: { Authorization: `Bearer ${process.env.META_ACCESS_TOKEN || ''}` },
+  });
+}
+
+// The number Yanvio's login codes are sent from (auth.ts uses
+// PLATFORM_PHONE_ID, or META_PHONE_ID during the pilot), as bare digits.
+export function platformNumberDigits(): Promise<string | null> {
+  const id = process.env.PLATFORM_PHONE_ID || process.env.META_PHONE_ID;
+  if (!id) return Promise.resolve(null);
+  return remembered("Yanvio's own number", `number:${id}`, async () => {
+    const r = await askMeta(id, 'display_phone_number');
+    return String(r.data?.display_phone_number || '').replace(/\D/g, '') || null;
+  });
+}
+
+// Which WhatsApp account owns an order form (Flow)? Meta only sends a
+// form from numbers in the account it was built in. Any other number
+// gets error #131009.
+export function flowOwnerWaba(flowId: string): Promise<string | null> {
+  return remembered(`the owner of order form ${flowId}`, `flow:${flowId}`, async () => {
+    const r = await askMeta(flowId, 'whatsapp_business_account{id}');
+    const owner = r.data?.whatsapp_business_account?.id ? String(r.data.whatsapp_business_account.id) : null;
+    if (owner) console.log(`🧩 Order form ${flowId} belongs to WhatsApp account ${owner}. Only numbers in that account will send it`);
+    return owner;
+  });
 }
 
 // Merchants onboarded through Embedded Signup have their own business
