@@ -19,7 +19,8 @@ import jwt from 'jsonwebtoken';
 import pool, { testDbConnection } from './db';
 import { authRouter, requireAuth, AuthedRequest } from './auth';
 import { channelByPhoneNumberId, channelByMerchantId, sendText, Channel, platformNumberDigits } from './wa';
-import { handleIncomingMessage, pauseBot } from './bot';
+import { handleIncomingMessage, pauseBot, sendFallbackFor } from './bot';
+import { cardRoute, drawnCardsProblem } from './cards';
 import { handlePartnerAdded, handleAccountUpdateOther, onboardingConfigProblems } from './onboarding';
 import { verifyStripeEvent, webhookSecretForOrder, saveStripeAccount, getStripeAccount } from './stripe';
 
@@ -124,6 +125,7 @@ function displayText(message: any): string {
     }
     return '[interactive message]';
   }
+  if (message.type === 'button') return `👉 ${message.button?.text || ''}`;
   return `[${message.type} message]`;
 }
 
@@ -133,6 +135,13 @@ function displayText(message: any): string {
 app.get('/ping', (_req: Request, res: Response) => {
   res.status(200).send('Pong! Server is awake.');
 });
+
+// ─────────────────────────────────────────────────────────────
+// PRODUCT CARD PICTURES
+// WhatsApp downloads the menu card for a product without a photo from
+// here, the moment the menu is sent. Signed links only (see cards.ts).
+// ─────────────────────────────────────────────────────────────
+app.get('/card/:sig/:file', cardRoute);
 
 // ─────────────────────────────────────────────────────────────
 // EMBEDDED SIGNUP RETURN PAGE
@@ -276,6 +285,9 @@ app.post('/webhook', async (req: Request, res: Response) => {
           details: err?.error_data?.details,
           href: err?.href,
         });
+        // Menu cards, a product photo or the Pay button that couldn't be
+        // delivered get their plain version sent instead.
+        await sendFallbackFor(String(status.id || ''), [err?.code, err?.title].filter(Boolean).join(' ') || 'no reason given');
       } else {
         console.log(line);
       }
@@ -843,5 +855,9 @@ server.listen(PORT, async () => {
     console.log('🚪 Embedded Signup ready (v2) — waiting for PARTNER_APP_INSTALLED');
   }
   if (process.env.DISABLE_AUTH === 'true') console.warn('⚠️  DISABLE_AUTH=true — never use in production.');
+  const cardsGap = drawnCardsProblem();
+  if (cardsGap) console.warn(`⚠️  Product cards for items without a photo are off: ${cardsGap}. Those shops get the list menu.`);
+  else console.log('🎨 Product cards ready: items without a photo get a drawn card');
+  if (process.env.MENU_CARDS === 'off') console.warn('⚠️  MENU_CARDS=off: every shop gets the list menu, not the photo cards.');
   await testDbConnection();
 });

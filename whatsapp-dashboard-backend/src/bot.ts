@@ -1,13 +1,16 @@
-// src/bot.ts — the ordering bot (Phase 2 + Razorpay payment links)
+// src/bot.ts — the ordering bot
 // ─────────────────────────────────────────────────────────────
-// Flow: IDLE ─"hi/menu"─▶ catalog ─tap item─▶ QTY_WAIT ─number─▶
-// CART (buttons) ─Confirm─▶ order created ➜ payment link sent
-// (when Razorpay keys are configured) ➜ webhook marks it PAID.
-// Without Razorpay keys, orders confirm exactly as before.
+// Flow: "hi" / "menu" ─▶ swipeable photo cards (🛒 Add · ℹ️ Details)
+// ─▶ How many? [1] [2] [5] or a typed number ─▶ basket (Add more ·
+// Place order · Cancel) ─▶ order saved ➜ a "💳 Pay £X" button when
+// the shop has Stripe connected ➜ Stripe's webhook marks it PAID.
+// The classic list menu is always one tap away, and it is what goes
+// out whenever the cards can't be sent.
 // ─────────────────────────────────────────────────────────────
 import pool from './db';
-import { Channel, sendText, sendList, sendButtons, sendImage, sendFlow, ListSection, flowOwnerWaba } from './wa';
+import { Channel, sendText, sendList, sendButtons, ListSection, sendCarousel, sendCtaUrl, MediaRef } from './wa';
 import { createCheckoutForMerchant } from './stripe';
+import { productCardUrl } from './cards';
 
 const GREETING = /^(hi|hii+|hello|hey|namaste|namaskar|menu|order|start|catalog|catalogue)\b/i;
 
@@ -116,7 +119,7 @@ function menuCard(business: string, groups: { title: string; rows: { name: strin
          `\n\nTap *View products* below to order \ud83d\udc47`;
 }
 
-async function sendCatalog(ctx: BotContext, page = 1) {
+async function sendCatalog(ctx: BotContext, page = 1, withCard = true) {
   const [rows]: any = await pool.query(
     `SELECT id, parent_id, name, unit, price FROM products
      WHERE merchant_id = ? AND active = 1
@@ -144,13 +147,13 @@ async function sendCatalog(ctx: BotContext, page = 1) {
       for (const k of kids) {
         entries.push({
           section: t.name,
-          row: { id: `prod_${k.id}`, title: k.name, description: `${money(k.price)} \u00B7 ${k.unit}` },
+          row: { id: `prod_${k.id}`, title: k.name, description: priceLine(k.price, k.unit) },
         });
       }
     } else {
       entries.push({
         section: '\ud83d\uded2 Menu',
-        row: { id: `prod_${t.id}`, title: t.name, description: `${money(t.price)} \u00B7 ${t.unit}` },
+        row: { id: `prod_${t.id}`, title: t.name, description: priceLine(t.price, t.unit) },
       });
     }
   }
@@ -177,8 +180,9 @@ async function sendCatalog(ctx: BotContext, page = 1) {
   const [mrows]: any = await pool.query('SELECT business_name FROM merchants WHERE id = ?', [ctx.merchantId]);
   const business = (mrows[0]?.business_name || 'Our shop').slice(0, 40);
 
-  // Page 1 gets the scannable price-list card first
-  if (p === 1) {
+  // Page 1 gets the scannable price-list card first, except when the
+  // customer asked for the list from under the cards.
+  if (p === 1 && withCard) {
     const groups: { title: string; rows: { name: string; price: number; unit: string }[] }[] = [];
     for (const e of entries) {
       if (e.row.id.startsWith('page_')) continue;
@@ -207,9 +211,266 @@ async function sendCatalog(ctx: BotContext, page = 1) {
   await ctx.logOutbound(`[Sent product catalog${totalPages > 1 ? ` p${p}/${totalPages}` : ''}]`, wamid);
 }
 
-// ── money + receipt formatting ─────────────────────────────
-// WhatsApp renders text between triple backticks in a monospace
-// font, which lets us align prices into a real receipt column.
+// ── THE MENU: swipeable photo cards ─────────────────────────
+// The menu is a row of product cards the customer swipes through: a
+// photo, the name and price, and two buttons, 🛒 Add and ℹ️ Details.
+// WhatsApp allows 10 cards per message, so bigger catalogues are split
+// into even pages (a carousel needs at least two cards, so a page is
+// never left with one). Products without a photo get a card drawn by
+// cards.ts. If the cards can't be sent for any reason, the classic
+// list above goes out instead, so a customer always gets a menu.
+// MENU_CARDS=off on the server switches everyone back to the list.
+const CARDS_PER_PAGE = 10;
+const QTY_CHOICES = [1, 2, 5];
+
+type Sellable = { id: number; name: string; price: number; unit: string; photo: string | null };
+
+// Everything a customer can order, in the dashboard's order: products
+// with options become one card per option ("Palm Plate — 10″").
+async function loadSellables(merchantId: number): Promise<Sellable[]> {
+  const [rows]: any = await pool.query(
+    `SELECT id, parent_id, name, unit, price, image_url FROM products
+     WHERE merchant_id = ? AND active = 1
+     ORDER BY sort_order, id`,
+    [merchantId]
+  );
+  const kidsBy: Record<number, any[]> = {};
+  for (const r of rows) if (r.parent_id) (kidsBy[r.parent_id] ||= []).push(r);
+  const out: Sellable[] = [];
+  for (const t of rows.filter((r: any) => !r.parent_id)) {
+    const kids = kidsBy[t.id] || [];
+    if (kids.length) {
+      for (const k of kids) out.push({ id: k.id, name: `${t.name} — ${k.name}`, price: Number(k.price), unit: k.unit, photo: k.image_url || t.image_url || null });
+    } else {
+      out.push({ id: t.id, name: t.name, price: Number(t.price), unit: t.unit, photo: t.image_url || null });
+    }
+  }
+  return out;
+}
+
+async function findItem(merchantId: number, productId: number): Promise<Sellable | null> {
+  if (!Number.isFinite(productId)) return null;
+  const [rows]: any = await pool.query(
+    `SELECT p.id, p.name, p.unit, p.price, p.image_url,
+            par.name AS parent_name, par.image_url AS parent_image
+     FROM products p
+     LEFT JOIN products par ON par.id = p.parent_id
+     WHERE p.id = ? AND p.merchant_id = ? AND p.active = 1`,
+    [productId, merchantId]
+  );
+  if (!rows.length) return null;
+  const p = rows[0];
+  return {
+    id: p.id,
+    name: p.parent_name ? `${p.parent_name} — ${p.name}` : p.name,
+    price: Number(p.price),
+    unit: p.unit,
+    photo: p.image_url || p.parent_image || null,
+  };
+}
+
+async function shopName(merchantId: number): Promise<string> {
+  const [rows]: any = await pool.query('SELECT business_name FROM merchants WHERE id = ?', [merchantId]);
+  return (rows[0]?.business_name || 'Our shop').slice(0, 40);
+}
+
+// "£12.00 · pack of 50", or just the price when there's no unit.
+function priceLine(price: number, unit: string | null | undefined) {
+  const u = String(unit || '').trim();
+  return u ? `${money(price)} · ${clip(u, 30)}` : money(price);
+}
+
+// Cloudinary photos come back as matching squares, as JPEG, and small:
+// WhatsApp refuses WebP/HEIC and anything over 5 MB, and cards look
+// best when every picture has the same shape. Padding (not cropping)
+// means a wide product photo is never cut off.
+function cardPhoto(url: string): string {
+  const m = url.match(/^(https:\/\/res\.cloudinary\.com\/[^/]+\/image\/upload\/)(.+)$/);
+  if (!m) return url;
+  const rest = m[2].replace(/\.(jpe?g|png|webp|heic|heif|avif|gif|bmp|tiff?)$/i, '.jpg');
+  return `${m[1]}c_pad,b_white,ar_1:1,w_800,f_jpg,q_auto/${rest}`;
+}
+
+// The picture for a product: its photo, or a card drawn by cards.ts.
+// Throws when neither is possible, which sends the caller to its plan B.
+function cardImage(item: Sellable, shop: string): MediaRef {
+  if (item.photo) return { link: cardPhoto(item.photo) };
+  return { link: productCardUrl({ shop, name: item.name, price: money(item.price), unit: item.unit }) };
+}
+
+// ── When WhatsApp can't deliver a rich message ──────────────
+// Cards and pictures are accepted at once and downloaded by WhatsApp a
+// moment later. If a picture can't be fetched, or the customer's app
+// can't show the message, a "failed" status arrives on the webhook
+// instead, and server.ts hands it to sendFallbackFor. Each such message
+// keeps a plain alternative here for 15 minutes.
+const FALLBACK_MS = 15 * 60 * 1000;
+const fallbacks = new Map<string, { at: number; what: string; run: () => Promise<void> }>();
+
+function keepFallback(wamid: string | null, what: string, run: () => Promise<void>) {
+  if (!wamid) return;
+  const now = Date.now();
+  for (const [id, f] of fallbacks) {
+    if (now - f.at <= FALLBACK_MS) break;
+    fallbacks.delete(id);
+  }
+  fallbacks.set(wamid, { at: now, what, run });
+}
+
+export async function sendFallbackFor(wamid: string, reason: string): Promise<boolean> {
+  const f = fallbacks.get(wamid);
+  if (!f) return false;
+  fallbacks.delete(wamid);
+  console.log(`↩️ ${f.what} didn't arrive (${reason}). Sending the plain version instead`);
+  try {
+    await f.run();
+  } catch (e: any) {
+    console.error('❌ The plain version failed too:', e.message);
+  }
+  return true;
+}
+
+// Same product added twice becomes one line with a bigger quantity.
+function addToCart(data: BotState, item: Omit<CartItem, 'qty'>, qty: number) {
+  const line = data.cart.find(c => c.product_id === item.product_id && c.price === item.price);
+  if (line) line.qty = Math.min(9999, line.qty + qty);
+  else data.cart.push({ ...item, qty: Math.min(9999, qty) });
+}
+
+async function itemGone(ctx: BotContext) {
+  const msg = 'That item is no longer available. Reply *menu* to see what we have now.';
+  const wamid = await sendText(ctx.channel, ctx.customerPhone, msg);
+  await ctx.logOutbound(msg, wamid);
+}
+
+// The product prompt: name, price and quantity buttons 1 / 2 / 5. With
+// withPhoto (ℹ️ Details, list picks) the product's picture sits on top.
+// The number buttons carry the product id, so tapping an old prompt
+// later still adds the right product.
+async function askQuantity(ctx: BotContext, data: BotState, item: Sellable, withPhoto: boolean, extra = '') {
+  data.pending = { product_id: item.id, name: item.name, unit: item.unit, price: item.price };
+  await setState(ctx.customerId, 'QTY_WAIT', data);
+  const body =
+    `*${item.name}*\n${priceLine(item.price, item.unit)}\n\n` +
+    `How many would you like? Tap a number, or type one.` +
+    (extra ? `\n\n${extra}` : '');
+  const buttons = QTY_CHOICES.map(n => ({ id: `qty:${item.id}:${n}`, title: String(n) }));
+  const plain = () => sendButtons(ctx.channel, ctx.customerPhone, body, buttons);
+  const label = `[How many?] ${item.name} · ${money(item.price)}`;
+
+  let wamid: string | null = null;
+  let sent = false;
+  if (withPhoto) {
+    try {
+      const header = cardImage(item, item.photo ? '' : await shopName(ctx.merchantId));
+      wamid = await sendButtons(ctx.channel, ctx.customerPhone, body, buttons, { header });
+      sent = true;
+      keepFallback(wamid, `[merchant ${ctx.merchantId}] The photo for ${item.name}`, async () => {
+        await ctx.logOutbound(label, await plain());
+      });
+    } catch (e: any) {
+      console.error('❌ Product photo failed, asking without it:', e.message);
+    }
+  }
+  if (!sent) wamid = await plain();
+  await ctx.logOutbound(label, wamid);
+}
+
+async function sendMenu(ctx: BotContext, data: BotState, page = 1) {
+  if (process.env.MENU_CARDS === 'off') {
+    await sendCatalog(ctx);
+    return;
+  }
+  const items = await loadSellables(ctx.merchantId);
+  if (items.length === 0) {
+    const msg = 'Our catalog is being set up. Please check back soon!';
+    const wamid = await sendText(ctx.channel, ctx.customerPhone, msg);
+    await ctx.logOutbound(msg, wamid);
+    return;
+  }
+  const shop = await shopName(ctx.merchantId);
+  const note = rulesNote(await getOrderRules(ctx.merchantId));
+
+  // A one-product shop needs no swiping: show it straight away.
+  if (items.length === 1) {
+    await askQuantity(ctx, data, items[0], true, note);
+    return;
+  }
+
+  const pages = Math.ceil(items.length / CARDS_PER_PAGE);
+  const p = Math.min(Math.max(1, Math.floor(page) || 1), pages);
+  const base = Math.floor(items.length / pages);
+  const extra = items.length % pages;
+  const start = (p - 1) * base + Math.min(p - 1, extra);
+  const slice = items.slice(start, start + base + (p <= extra ? 1 : 0));
+
+  try {
+    const cards = slice.map(it => ({
+      image: cardImage(it, shop),
+      text: `*${clip(it.name, 100)}*\n${priceLine(it.price, it.unit)}`,
+      buttons: [
+        { id: `add:${it.id}`, title: '🛒 Add' },
+        { id: `info:${it.id}`, title: 'ℹ️ Details' },
+      ],
+    }));
+    const body = [
+      `🛍️ *${shop}*`,
+      pages > 1 ? `Swipe 👉 to browse (page ${p} of ${pages}), then tap *🛒 Add*.` : 'Swipe 👉 to browse, then tap *🛒 Add*.',
+      note,
+    ].filter(Boolean).join('\n');
+    const wamid = await sendCarousel(ctx.channel, ctx.customerPhone, body, cards);
+    await ctx.logOutbound(`[Menu cards${pages > 1 ? ` ${p}/${pages}` : ''}] ${slice.map(s => s.name).join(', ')}`, wamid);
+    const photos = slice.filter(s => s.photo).length;
+    console.log(`🃏 [merchant ${ctx.merchantId}] menu cards${pages > 1 ? ` page ${p}/${pages}` : ''} sent: ${photos} photo${photos === 1 ? '' : 's'}, ${slice.length - photos} drawn`);
+    keepFallback(wamid, `[merchant ${ctx.merchantId}] Menu cards for ${ctx.customerPhone}`, () => sendCatalog(ctx));
+  } catch (e: any) {
+    console.error('❌ Menu cards failed, sending the list instead:', e.message);
+    await sendCatalog(ctx);
+    return;
+  }
+
+  // A moment's pause so the cards, which WhatsApp has to fetch pictures
+  // for, land before the little message under them.
+  await new Promise(r => setTimeout(r, 1200));
+  try {
+    await sendMenuOptions(ctx, data, p, pages, start, slice.length, items.length);
+  } catch (e: any) {
+    console.error('❌ Menu options failed:', e.message);
+  }
+}
+
+// The small message under the cards: next page, basket, and the same
+// menu as a list (for anyone whose WhatsApp doesn't show the cards).
+async function sendMenuOptions(ctx: BotContext, data: BotState, p: number, pages: number, start: number, count: number, total: number) {
+  const inBasket = data.cart.reduce((s, c) => s + c.qty, 0);
+  const buttons: { id: string; title: string }[] = [];
+  if (p < pages) buttons.push({ id: `menu:${p + 1}`, title: '▶ More products' });
+  if (inBasket > 0) buttons.push({ id: 'menu:basket', title: `🧺 Basket (${inBasket})` });
+  buttons.push({ id: 'menu:list', title: '📋 Full list' });
+  const lines: string[] = [];
+  if (pages > 1) lines.push(`The cards show products ${start + 1}–${start + count} of ${total}.`);
+  if (inBasket > 0) lines.push(`🧺 ${inBasket} item${inBasket > 1 ? 's' : ''} in your basket · ${money(cartTotal(data.cart))}`);
+  lines.push('Prefer to choose from a list? Tap *📋 Full list*.');
+  const wamid = await sendButtons(ctx.channel, ctx.customerPhone, lines.join('\n'), buttons);
+  await ctx.logOutbound(`[Menu options] ${buttons.map(b => b.title).join(' · ')}`, wamid);
+}
+
+// A tap on a card may arrive as an interactive button_reply (the usual
+// shape) or as a plain "button" message with a payload. Same thing.
+function normaliseTap(message: any): any {
+  if (message?.type === 'button' && message.button?.payload) {
+    return {
+      ...message,
+      type: 'interactive',
+      interactive: { type: 'button_reply', button_reply: { id: message.button.payload, title: message.button.text || '' } },
+    };
+  }
+  return message;
+}
+
+// ── money + the printed price list ──────────────────────────
+// The price list (menuCard) sits between triple backticks, which
+// WhatsApp shows in a monospace font, so its prices line up.
 const money = (n: number) => '\u00A3' + Number(n || 0).toFixed(2);
 
 function cartTotal(cart: CartItem[]) {
@@ -218,25 +479,29 @@ function cartTotal(cart: CartItem[]) {
 
 const W = 30; // safe monospace width on a phone
 
-function padRow(label: string, amount: string) {
-  const room = W - amount.length - 1;
-  const lbl = label.length > room ? label.slice(0, room - 1) + '.' : label;
-  return lbl + ' '.repeat(Math.max(1, W - lbl.length - amount.length)) + amount;
+// ── basket and receipt text ─────────────────────────────────
+// Plain lines, not a monospace receipt: WhatsApp shows messages with
+// buttons in a narrower bubble, and an aligned receipt wrapped badly on
+// many phones. These lines simply wrap like normal text.
+const BASKET_MAX_LINES = 15;
+const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+
+function itemLines(cart: CartItem[]): string {
+  const lines = cart.slice(0, BASKET_MAX_LINES)
+    .map(c => `• ${c.qty} × ${clip(c.name, 60)} — ${money(c.qty * c.price)}`);
+  if (cart.length > BASKET_MAX_LINES) lines.push(`• …and ${cart.length - BASKET_MAX_LINES} more`);
+  return lines.join('\n');
 }
 
-// A monospace receipt block: aligned item lines, rule, total.
-// When the shop charges delivery, Subtotal and Delivery lines sit
-// above the total so the customer sees exactly what they pay for.
-function receipt(cart: CartItem[], totalLabel = 'TOTAL', price?: BasketPrice) {
-  const rows = cart.map(c => padRow(`${c.qty} x ${c.name}`, money(c.qty * c.price)));
-  const rule = '-'.repeat(W);
-  const extra: string[] = [];
-  if (price && (price.delivery > 0 || price.freeDelivery)) {
-    extra.push(padRow('Subtotal', money(price.subtotal)));
-    extra.push(padRow('Delivery', price.freeDelivery ? 'FREE' : money(price.delivery)));
+// Subtotal and Delivery only appear when the shop charges delivery.
+function totalsLines(price: BasketPrice, totalLabel = 'Total'): string {
+  const lines: string[] = [];
+  if (price.delivery > 0 || price.freeDelivery) {
+    lines.push(`Subtotal: ${money(price.subtotal)}`);
+    lines.push(`Delivery: ${price.freeDelivery ? 'FREE' : money(price.delivery)}`);
   }
-  const tot = padRow(totalLabel, money(price ? price.total : cartTotal(cart)));
-  return '```' + rows.join('\n') + '\n' + rule + '\n' + [...extra, tot].join('\n') + '```';
+  lines.push(`*${totalLabel}: ${money(price.total)}*`);
+  return lines.join('\n');
 }
 
 // ── minimum order + delivery charge ─────────────────────────
@@ -310,67 +575,8 @@ function rulesNote(r: OrderRules) {
   return (r.delivery_fee > 0 ? '\ud83d\ude9a ' : '\ud83e\uddfa ') + bits.join(' \u00B7 ');
 }
 
-// Plain one-line summary for the dashboard chat log
-// ── Multi-select menu via WhatsApp Flows ────────────────────
-// Falls back to the tappable list if no flow is configured.
-const FLOW_ID = process.env.WHATSAPP_FLOW_ID;
-const FLOW_SCREEN = process.env.WHATSAPP_FLOW_SCREEN || 'ORDER';
-const FLOW_MAX = 20; // CheckboxGroup limit
-
-async function sendFlowMenu(ctx: BotContext): Promise<boolean> {
-  if (!FLOW_ID) return false;
-
-  // The form belongs to the WhatsApp account it was built in, and Meta
-  // refuses it from any other account's number (#131009). Shops in any
-  // other account go straight to the product list, with no failed call.
-  const owner = await flowOwnerWaba(FLOW_ID);
-  if (!owner || String(ctx.channel.waba_id || '') !== owner) return false;
-
-  const [rows]: any = await pool.query(
-    `SELECT p.id, p.name, p.unit, p.price, par.name AS parent_name
-     FROM products p
-     LEFT JOIN products par ON par.id = p.parent_id
-     WHERE p.merchant_id = ? AND p.active = 1
-       AND (p.parent_id IS NOT NULL
-            OR NOT EXISTS (SELECT 1 FROM products k
-                           WHERE k.parent_id = p.id AND k.active = 1))
-     ORDER BY p.sort_order, p.id
-     LIMIT ?`,
-    [ctx.merchantId, FLOW_MAX]
-  );
-  if (rows.length < 2) return false; // CheckboxGroup needs at least 2
-
-  const [mrows]: any = await pool.query('SELECT business_name FROM merchants WHERE id = ?', [ctx.merchantId]);
-  const business = (mrows[0]?.business_name || 'Our shop').slice(0, 40);
-
-  const products = rows.map((r: any) => ({
-    id: String(r.id),
-    title: (r.parent_name ? `${r.parent_name} \u2014 ${r.name}` : r.name).slice(0, 80),
-    description: `${money(r.price)} \u00B7 ${r.unit}`.slice(0, 300),
-  }));
-
-  try {
-    const wamid = await sendFlow(ctx.channel, ctx.customerPhone, {
-      flowId: FLOW_ID,
-      flowToken: `c${ctx.customerId}-${Date.now()}`,
-      header: business,
-      // plus the shop's minimum order / delivery line, when it has one
-      body: ['Tick everything you need, then tap Continue. We\u2019ll ask how many of each.',
-             rulesNote(await getOrderRules(ctx.merchantId))].filter(Boolean).join('\n\n'),
-      footer: 'Choose as many as you like',
-      cta: 'Start order',
-      screen: FLOW_SCREEN,
-      data: { products },
-    });
-    await ctx.logOutbound('[Sent order form]', wamid);
-    return true;
-  } catch (e: any) {
-    console.error('\u274c Flow send failed, falling back to list:', e.message);
-    return false;
-  }
-}
-
-// Ask for the next queued item's quantity, or review the basket if done.
+// Ask for the next queued item's quantity (items picked together in
+// the old order form), or show the basket when they're all done.
 async function askNextQuantity(ctx: BotContext, data: BotState) {
   const next = (data.queue || []).shift();
   if (!next) {
@@ -379,17 +585,16 @@ async function askNextQuantity(ctx: BotContext, data: BotState) {
     await sendCartReview(ctx, data);
     return;
   }
-  data.pending = next;
-  await setState(ctx.customerId, 'QTY_WAIT', data);
   const left = (data.queue || []).length;
-  const ask =
-    `*${next.name}*\n${money(next.price)} \u00B7 ${next.unit}\n\n` +
-    `How many would you like? Reply with a number, e.g. *2*` +
-    (left > 0 ? `\n\n_${left} more item${left > 1 ? 's' : ''} after this_` : '');
-  const wamid = await sendText(ctx.channel, ctx.customerPhone, ask);
-  await ctx.logOutbound(ask, wamid);
+  await askQuantity(
+    ctx, data,
+    { id: next.product_id, name: next.name, price: next.price, unit: next.unit, photo: null },
+    false,
+    left > 0 ? `_${left} more item${left > 1 ? 's' : ''} after this_` : ''
+  );
 }
 
+// Plain one-line summary for the dashboard chat log
 function cartLines(cart: CartItem[]) {
   return cart.map(c => `${c.qty} x ${c.name} ${money(c.qty * c.price)}`).join(', ');
 }
@@ -406,28 +611,26 @@ async function sendCartReview(ctx: BotContext, data: BotState, known?: OrderRule
     // stays off this message and "add £X more" is easy to follow.
     const fee = rules.delivery_fee > 0;
     const body =
-      `\ud83e\uddfa *Your basket*\n\n` +
-      receipt(data.cart, fee ? 'SUBTOTAL' : 'TOTAL') +
-      `\n\nOur minimum order is *${money(rules.min_order)}*${fee ? ' before delivery' : ''}. ` +
+      `${itemLines(data.cart)}\n\n*${fee ? 'Subtotal' : 'Total'}: ${money(price.subtotal)}*\n\n` +
+      `Our minimum order is *${money(rules.min_order)}*${fee ? ' before delivery' : ''}. ` +
       `Add *${money(price.shortfall)}* more to place your order.`;
     const wamid = await sendButtons(ctx.channel, ctx.customerPhone, body, [
       { id: 'cart_add', title: 'Add more' },
       { id: 'cart_cancel', title: 'Cancel' },
-    ]);
+    ], { header: '🧺 Your basket' });
     await ctx.logOutbound(`[Basket] ${cartLines(data.cart)} - ${money(price.subtotal)}, under the ${money(rules.min_order)} minimum`, wamid);
     return;
   }
 
   const body =
-    `\ud83e\uddfa *Your basket*\n\n` +
-    receipt(data.cart, 'TOTAL', price) +
-    (price.toFreeDelivery > 0 ? `\n\n\ud83d\ude9a Add ${money(price.toFreeDelivery)} more for *free delivery*.` : '') +
+    `${itemLines(data.cart)}\n\n${totalsLines(price)}` +
+    (price.toFreeDelivery > 0 ? `\n\n🚚 Add ${money(price.toFreeDelivery)} more for *free delivery*.` : '') +
     `\n\nReady to place the order?`;
   const wamid = await sendButtons(ctx.channel, ctx.customerPhone, body, [
     { id: 'cart_add', title: 'Add more' },
     { id: 'cart_confirm', title: 'Place order' },
     { id: 'cart_cancel', title: 'Cancel' },
-  ]);
+  ], { header: '🧺 Your basket' });
   const incl = price.delivery > 0 ? ` incl. ${money(price.delivery)} delivery` : '';
   await ctx.logOutbound(`[Basket] ${cartLines(data.cart)} - total ${money(price.total)}${incl}`, wamid);
 }
@@ -467,23 +670,42 @@ async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules) {
     customerPhone: ctx.customerPhone,
   });
 
-  let confirmText: string;
+  let wamid: string | null = null;
+  let logText: string;
   if (link) {
     await pool.query('UPDATE orders SET payment_ref = ? WHERE id = ?', [link.id, orderId]);
-    confirmText =
-      `\ud83e\uddfe *Order ${orderNo}*\n\n` +
-      receipt(data.cart, 'TO PAY', price) +
-      `\n\n\ud83d\udcb3 *Pay securely here*\n${link.url}\n\n` +
-      `Your order is confirmed the moment payment clears.`;
+    // A "Pay £X" button instead of a long link. If WhatsApp won't take
+    // the button for any reason, the link goes out as plain text.
+    const body =
+      `${itemLines(data.cart)}\n\n${totalsLines(price, 'To pay')}\n\n` +
+      `Your order is confirmed as soon as payment goes through.`;
+    logText = `🧾 *Order ${orderNo}*\n\n${body}\n\n💳 Pay here: ${link.url}`;
+    const asText = logText;
+    let sent = false;
+    try {
+      wamid = await sendCtaUrl(ctx.channel, ctx.customerPhone, {
+        header: `🧾 Order ${orderNo}`,
+        body,
+        footer: 'Secure payment by Stripe',
+        buttonText: `💳 Pay ${money(total)}`,
+        url: link.url,
+      });
+      sent = true;
+      keepFallback(wamid, `[merchant ${ctx.merchantId}] The Pay button for ${orderNo}`, async () => {
+        await ctx.logOutbound(asText, await sendText(ctx.channel, ctx.customerPhone, asText));
+      });
+    } catch (e: any) {
+      console.error('❌ Pay button failed, sending the link as text:', e.message);
+    }
+    if (!sent) wamid = await sendText(ctx.channel, ctx.customerPhone, logText);
   } else {
-    confirmText =
-      `\u2705 *Order confirmed*\n\nOrder no: *${orderNo}*\n\n` +
-      receipt(data.cart, 'TOTAL', price) +
-      `\n\nWe\u2019ll keep you posted as it\u2019s prepared. Thank you!`;
+    logText =
+      `✅ *Order confirmed*\nOrder no: *${orderNo}*\n\n` +
+      `${itemLines(data.cart)}\n\n${totalsLines(price)}\n\n` +
+      `We’ll keep you posted as it’s prepared. Thank you!`;
+    wamid = await sendText(ctx.channel, ctx.customerPhone, logText);
   }
-
-  const wamid = await sendText(ctx.channel, ctx.customerPhone, confirmText);
-  await ctx.logOutbound(confirmText, wamid);
+  await ctx.logOutbound(logText, wamid);
 
   // Tell the merchant's dashboard, instantly.
   ctx.emit('order:new', {
@@ -495,12 +717,12 @@ async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules) {
   });
 
   const incl = price.delivery > 0 ? ` incl. ${money(price.delivery)} delivery` : '';
-  console.log(`\ud83e\uddfe [merchant ${ctx.merchantId}] ORDER ${orderNo} \u2014 ${money(total)}${incl} (${data.cart.length} items)${link ? ' + payment link' : ''}`);
+  console.log(`🧾 [merchant ${ctx.merchantId}] ORDER ${orderNo} — ${money(total)}${incl} (${data.cart.length} items)${link ? ' + payment link' : ''}`);
 }
 
 // ── entry point: true = bot handled it, false = ordinary chat ─
 export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
-  const { message } = ctx;
+  const message = normaliseTap(ctx.message);
   const { state, data } = await getState(ctx.customerId);
 
   // 0) Is the shop owner handling this conversation themselves?
@@ -518,11 +740,12 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
     if (wakeWord) await clearPause(ctx.customerId);
   }
 
-  // 1) Interactive replies (list picks and button taps)
+  // 1) Interactive replies (card and button taps, list picks)
   if (message.type === 'interactive') {
     const kind = message.interactive?.type;
 
-    // ── Flow submitted: several items picked at once ──
+    // ── Order form submitted: several items picked at once ──
+    // (Forms already sitting in chats from before the cards still work.)
     if (kind === 'nfm_reply') {
       let picked: string[] = [];
       try {
@@ -536,7 +759,7 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
       }
 
       if (!picked.length) {
-        const msg = 'Nothing was selected. Reply *menu* to open the order form again.';
+        const msg = 'Nothing was selected. Reply *menu* to see our products.';
         const wamid = await sendText(ctx.channel, ctx.customerPhone, msg);
         await ctx.logOutbound(msg, wamid);
         return true;
@@ -553,13 +776,13 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
 
       data.queue = rows.map((r: any) => ({
         product_id: r.id,
-        name: r.parent_name ? `${r.parent_name} \u2014 ${r.name}` : r.name,
+        name: r.parent_name ? `${r.parent_name} — ${r.name}` : r.name,
         unit: r.unit,
         price: Number(r.price),
       }));
 
       const n = data.queue.length;
-      const intro = `\u2705 ${n} item${n > 1 ? 's' : ''} selected. Let\u2019s get the quantities.`;
+      const intro = `✅ ${n} item${n > 1 ? 's' : ''} selected. Let’s get the quantities.`;
       const wamid = await sendText(ctx.channel, ctx.customerPhone, intro);
       await ctx.logOutbound(intro, wamid);
 
@@ -567,53 +790,17 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
       return true;
     }
 
+    // ── A pick from the list menu ──
     if (kind === 'list_reply') {
       const rowId: string = message.interactive.list_reply?.id || '';
       if (rowId.startsWith('page_')) {
-        const nextPage = Number(rowId.slice(5)) || 1;
-        await sendCatalog(ctx, nextPage);
+        await sendCatalog(ctx, Number(rowId.slice(5)) || 1);
         return true;
       }
       if (rowId.startsWith('prod_')) {
-        const productId = Number(rowId.slice(5));
-        const [rows]: any = await pool.query(
-          `SELECT p.id, p.name, p.unit, p.price, p.image_url,
-                  par.name AS parent_name, par.image_url AS parent_image
-           FROM products p
-           LEFT JOIN products par ON par.id = p.parent_id
-           WHERE p.id = ? AND p.merchant_id = ? AND p.active = 1`,
-          [productId, ctx.merchantId]
-        );
-        if (rows.length === 0) {
-          const msg = 'That item is no longer available. Reply *menu* to see the current catalog.';
-          const wamid = await sendText(ctx.channel, ctx.customerPhone, msg);
-          await ctx.logOutbound(msg, wamid);
-          return true;
-        }
-        const p = rows[0];
-        const fullName = p.parent_name ? `${p.parent_name} — ${p.name}` : p.name;
-        const photo = p.image_url || p.parent_image;
-
-        // Show the customer what they picked (photo + price), then ask quantity.
-        if (photo) {
-          try {
-            const imgWamid = await sendImage(ctx.channel, ctx.customerPhone, {
-              link: photo,
-              caption: `*${fullName}*\n${money(p.price)} \u00B7 ${p.unit}`,
-            });
-            await ctx.logOutbound(`[Photo] ${fullName}`, imgWamid);
-          } catch (imgErr: any) {
-            console.error('❌ Product photo failed:', imgErr.message); // continue without it
-          }
-        }
-
-        data.pending = { product_id: p.id, name: fullName, unit: p.unit, price: Number(p.price) };
-        await setState(ctx.customerId, 'QTY_WAIT', data);
-        const ask =
-          `*${fullName}*\n${money(p.price)} \u00B7 ${p.unit}\n\n` +
-          `How many would you like? Just reply with a number, e.g. *2*`;
-        const wamid = await sendText(ctx.channel, ctx.customerPhone, ask);
-        await ctx.logOutbound(ask, wamid);
+        const item = await findItem(ctx.merchantId, Number(rowId.slice(5)));
+        if (!item) await itemGone(ctx);
+        else await askQuantity(ctx, data, item, true);
         return true;
       }
       return true;
@@ -622,15 +809,62 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
     if (kind === 'button_reply') {
       const btnId: string = message.interactive.button_reply?.id || '';
 
-      if (btnId === 'cart_add') {
-        const usedFlow = await sendFlowMenu(ctx);
-        if (!usedFlow) await sendCatalog(ctx);
+      // ── On a card: 🛒 Add, or ℹ️ Details (the same, with the photo) ──
+      if (btnId.startsWith('add:') || btnId.startsWith('info:')) {
+        const item = await findItem(ctx.merchantId, Number(btnId.slice(btnId.indexOf(':') + 1)));
+        if (!item) await itemGone(ctx);
+        else await askQuantity(ctx, data, item, btnId.startsWith('info:'));
+        return true;
+      }
+
+      // ── A quantity button: qty:<product id>:<how many> ──
+      // The id travels with the button, so an older prompt still adds
+      // the product it was showing.
+      if (btnId.startsWith('qty:')) {
+        const [, pid, n] = btnId.split(':');
+        const qty = Number(n);
+        const item = await findItem(ctx.merchantId, Number(pid));
+        if (!item) {
+          await itemGone(ctx);
+          return true;
+        }
+        if (!Number.isInteger(qty) || qty < 1 || qty > 9999) return true;
+        addToCart(data, { product_id: item.id, name: item.name, unit: item.unit, price: item.price }, qty);
+        data.pending = null;
+        if ((data.queue || []).length > 0) {
+          await askNextQuantity(ctx, data);
+          return true;
+        }
         await setState(ctx.customerId, 'CART', data);
+        await sendCartReview(ctx, data);
+        return true;
+      }
+
+      // ── Under the cards: the same menu as a list, the basket, next page ──
+      if (btnId === 'menu:list') {
+        await sendCatalog(ctx, 1, false);
+        return true;
+      }
+      if (btnId === 'menu:basket') {
+        if (data.cart.length > 0) await sendCartReview(ctx, data);
+        else await sendMenu(ctx, data);
+        return true;
+      }
+      if (btnId.startsWith('menu:')) {
+        await sendMenu(ctx, data, Number(btnId.slice(5)) || 1);
+        return true;
+      }
+
+      if (btnId === 'cart_add') {
+        data.pending = null;
+        data.queue = [];
+        await setState(ctx.customerId, 'CART', data);
+        await sendMenu(ctx, data);
         return true;
       }
       if (btnId === 'cart_confirm') {
         if (data.cart.length === 0) {
-          await sendCatalog(ctx);
+          await sendMenu(ctx, data);
           return true;
         }
         // Checked here too, not only when the buttons were drawn: an old
@@ -660,19 +894,22 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
   // 2) Text messages
   if (message.type === 'text') {
     const text: string = (message.text?.body || '').trim();
+    // "menu" while a quantity is being asked opens the menu; it isn't a
+    // wrong answer. ("order 5" has a number in it, so that's a quantity.)
+    const wantsMenu = GREETING.test(text) && !/\d/.test(text);
 
-    if (state === 'QTY_WAIT' && data.pending) {
+    if (state === 'QTY_WAIT' && data.pending && !wantsMenu) {
       const qty = parseInt(text.replace(/\D/g, ''), 10);
       if (!qty || qty < 1 || qty > 9999) {
-        const ask = `Sorry \u2014 please reply with just a number for *${data.pending.name}*, e.g. *2*`;
+        const ask = `Sorry — please tap a number, or reply with one, for *${data.pending.name}*, e.g. *2*`;
         const wamid = await sendText(ctx.channel, ctx.customerPhone, ask);
         await ctx.logOutbound(ask, wamid);
         return true;
       }
-      data.cart.push({ ...data.pending, qty });
+      addToCart(data, data.pending, qty);
       data.pending = null;
 
-      // More items queued from the Flow? Ask the next one.
+      // More items queued from an order form? Ask the next one.
       if ((data.queue || []).length > 0) {
         await askNextQuantity(ctx, data);
         return true;
@@ -684,9 +921,12 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
     }
 
     if (GREETING.test(text)) {
-      const usedFlow = await sendFlowMenu(ctx);
-      if (!usedFlow) await sendCatalog(ctx);
+      // State first: a one-product shop's menu is a quantity question,
+      // and that sets the state itself.
+      data.pending = null;
+      data.queue = [];
       await setState(ctx.customerId, data.cart.length > 0 ? 'CART' : 'IDLE', data);
+      await sendMenu(ctx, data);
       return true;
     }
 

@@ -93,10 +93,10 @@ function tokenFor(channel: Channel): string {
   }
 }
 
-async function post(channel: Channel, payload: any): Promise<string | null> {
+async function post(channel: Channel, payload: any, version = 'v21.0'): Promise<string | null> {
   try {
     const resp = await axios.post(
-      `https://graph.facebook.com/v21.0/${channel.phone_number_id}/messages`,
+      `https://graph.facebook.com/${version}/${channel.phone_number_id}/messages`,
       { messaging_product: 'whatsapp', recipient_type: 'individual', ...payload },
       { headers: { Authorization: `Bearer ${tokenFor(channel)}`, 'Content-Type': 'application/json' } }
     );
@@ -210,22 +210,102 @@ export function sendImage(
   });
 }
 
+// A picture for a header or a card: a public HTTPS link WhatsApp's
+// servers download at send time (JPEG or PNG, under 5 MB), or the id of
+// an image already uploaded to WhatsApp.
+export type MediaRef = { link: string } | { id: string };
+
 // ── Interactive REPLY BUTTONS (max 3, title ≤ 20 chars) ─────
+// Optional header: a line of text, or a picture shown above the text.
 export function sendButtons(
   channel: Channel, to: string, body: string,
-  buttons: { id: string; title: string }[]
+  buttons: { id: string; title: string }[],
+  opts: { header?: string | MediaRef; footer?: string } = {}
 ) {
+  const header = typeof opts.header === 'string'
+    ? { type: 'text', text: opts.header.slice(0, 60) }
+    : opts.header ? { type: 'image', image: opts.header } : undefined;
   return post(channel, {
     to,
     type: 'interactive',
     interactive: {
       type: 'button',
+      ...(header ? { header } : {}),
       body: { text: body.slice(0, 1024) },
+      ...(opts.footer ? { footer: { text: opts.footer.slice(0, 60) } } : {}),
       action: {
         buttons: buttons.slice(0, 3).map(b => ({
           type: 'reply',
           reply: { id: b.id, title: b.title.slice(0, 20) },
         })),
+      },
+    },
+  });
+}
+
+// ── Interactive CAROUSEL (swipeable photo cards) ────────────
+// 2 to 10 cards. Each has a picture, up to 160 characters of text with
+// at most 2 line breaks, and the same quick-reply buttons as every other
+// card (titles ≤ 20 chars). The message itself is body text only: no
+// header, footer or buttons of its own. Meta's own example marks each
+// card "type": "cta_url" even when its buttons are quick replies, and
+// is written against API v23.0, so carousels are sent on that version.
+const CAROUSEL_API = 'v23.0';
+
+export type CarouselCard = { image: MediaRef; text: string; buttons: { id: string; title: string }[] };
+
+function cardText(text: string) {
+  const lines = text.split('\n');
+  const kept = lines.length > 3 ? [...lines.slice(0, 2), lines.slice(2).join(' ')] : lines;
+  const joined = kept.join('\n');
+  return joined.length > 160 ? joined.slice(0, 159) + '…' : joined;
+}
+
+export async function sendCarousel(channel: Channel, to: string, body: string, cards: CarouselCard[]) {
+  if (cards.length < 2 || cards.length > 10) throw new Error(`a carousel needs 2 to 10 cards, not ${cards.length}`);
+  const n = cards[0].buttons.length;
+  if (n < 1 || cards.some(c => c.buttons.length !== n)) throw new Error('every carousel card needs the same number of buttons');
+  return post(channel, {
+    to,
+    type: 'interactive',
+    interactive: {
+      type: 'carousel',
+      body: { text: body.slice(0, 1024) },
+      action: {
+        cards: cards.map((c, i) => ({
+          card_index: i,
+          type: 'cta_url',
+          header: { type: 'image', image: c.image },
+          body: { text: cardText(c.text) },
+          action: {
+            buttons: c.buttons.map(b => ({
+              type: 'quick_reply',
+              quick_reply: { id: b.id.slice(0, 256), title: b.title.slice(0, 20) },
+            })),
+          },
+        })),
+      },
+    },
+  }, CAROUSEL_API);
+}
+
+// ── Interactive CTA URL (one button that opens a web page) ──
+// "Pay £21.78" as a real button instead of a long link in the text.
+export function sendCtaUrl(
+  channel: Channel, to: string,
+  opts: { header?: string; body: string; footer?: string; buttonText: string; url: string }
+) {
+  return post(channel, {
+    to,
+    type: 'interactive',
+    interactive: {
+      type: 'cta_url',
+      ...(opts.header ? { header: { type: 'text', text: opts.header.slice(0, 60) } } : {}),
+      body: { text: opts.body.slice(0, 1024) },
+      ...(opts.footer ? { footer: { text: opts.footer.slice(0, 60) } } : {}),
+      action: {
+        name: 'cta_url',
+        parameters: { display_text: opts.buttonText.slice(0, 20), url: opts.url },
       },
     },
   });
