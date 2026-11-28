@@ -511,15 +511,27 @@ function fitted(build: (maxLines: number) => string, limit = 1024): string {
   return build(1).slice(0, limit);
 }
 
-// Subtotal and Delivery only appear when the shop charges delivery.
+// Subtotal appears when something is added to the items (delivery or
+// VAT). VAT added on top gets its own line above the total; VAT already
+// in the prices is noted under it.
 function totalsLines(price: BasketPrice, totalLabel = 'Total'): string {
   const lines: string[] = [];
-  if (price.delivery > 0 || price.freeDelivery) {
-    lines.push(`Subtotal: ${money(price.subtotal)}`);
-    lines.push(`Delivery: ${price.freeDelivery ? 'FREE' : money(price.delivery)}`);
-  }
+  const delivery = price.delivery > 0 || price.freeDelivery;
+  const vatAdded = price.vat > 0 && !price.vatIncluded;
+  if (delivery || vatAdded) lines.push(`Subtotal: ${money(price.subtotal)}`);
+  if (delivery) lines.push(`Delivery: ${price.freeDelivery ? 'FREE' : money(price.delivery)}`);
+  if (vatAdded) lines.push(`VAT (${price.vatRate}%): ${money(price.vat)}`);
   lines.push(`*${totalLabel}: ${money(price.total)}*`);
+  if (price.vat > 0 && price.vatIncluded) lines.push(`_Includes VAT (${price.vatRate}%): ${money(price.vat)}_`);
   return lines.join('\n');
+}
+
+// " incl. £2.50 delivery + £9.30 VAT", for logs.
+function inclText(price: BasketPrice) {
+  const parts: string[] = [];
+  if (price.delivery > 0) parts.push(`${money(price.delivery)} delivery`);
+  if (price.vat > 0) parts.push(`${money(price.vat)} VAT`);
+  return parts.length ? ` incl. ${parts.join(' + ')}` : '';
 }
 
 // ── minimum order + delivery charge ─────────────────────────
@@ -527,10 +539,35 @@ function totalsLines(price: BasketPrice, totalLabel = 'Total'): string {
 // that's the default, so nobody's bot changes until they choose to.
 // Sums are done in whole pence: 0.1 + 0.2 isn't 0.3 in floating
 // point, and "add £0.00 more" is not a message to send a customer.
-type OrderRules = { min_order: number; delivery_fee: number; free_over: number | null };
-const NO_RULES: OrderRules = { min_order: 0, delivery_fee: 0, free_over: null };
+type OrderRules = {
+  min_order: number; delivery_fee: number; free_over: number | null;
+  vat_rate: number | null;   // null = not VAT registered; else 0, 5 or 20
+  vat_inclusive: boolean;    // prices already include VAT (else it's added)
+};
+const NO_RULES: OrderRules = { min_order: 0, delivery_fee: 0, free_over: null, vat_rate: null, vat_inclusive: true };
+export const VAT_RATES = [0, 5, 20]; // the UK rates; anything else in the database is ignored
 
+// VAT comes from a query of its own, so the minimum and delivery rules
+// keep working on a database that hasn't had migrate_v10 yet (then
+// there's simply no VAT).
+let vatWarned = false;
 async function getOrderRules(merchantId: number): Promise<OrderRules> {
+  const rules: OrderRules = { ...NO_RULES, ...(await deliveryRules(merchantId)) };
+  try {
+    const [rows]: any = await pool.query('SELECT vat_rate, prices_include_vat FROM merchants WHERE id = ?', [merchantId]);
+    const r = rows[0];
+    if (r && r.vat_rate !== null && r.vat_rate !== undefined && VAT_RATES.includes(Number(r.vat_rate))) {
+      rules.vat_rate = Number(r.vat_rate);
+      rules.vat_inclusive = Number(r.prices_include_vat) !== 0;
+    }
+  } catch (e: any) {
+    if (!vatWarned) console.error('⚠️ VAT settings unavailable (has migrate_v10 run?):', e.message);
+    vatWarned = true;
+  }
+  return rules;
+}
+
+async function deliveryRules(merchantId: number): Promise<Omit<OrderRules, 'vat_rate' | 'vat_inclusive'>> {
   try {
     const [rows]: any = await pool.query(
       'SELECT min_order_value, delivery_fee, free_delivery_over FROM merchants WHERE id = ?',
@@ -554,8 +591,11 @@ async function getOrderRules(merchantId: number): Promise<OrderRules> {
 const pence = (n: number) => Math.round(Number(n || 0) * 100);
 
 type BasketPrice = {
-  subtotal: number;       // items only, £
+  subtotal: number;       // items only, £, as the shop prices them
   delivery: number;       // £ charged for delivery (0 when free or off)
+  vat: number;            // £ VAT in the total (added on top, or included)
+  vatRate: number | null; // the shop's rate; null = not VAT registered
+  vatIncluded: boolean;   // true = already in the prices, false = added
   total: number;          // what the customer pays, £
   meetsMinimum: boolean;
   shortfall: number;      // £ still needed to reach the minimum
@@ -563,6 +603,9 @@ type BasketPrice = {
   toFreeDelivery: number; // £ more that would make delivery free (0 = n/a)
 };
 
+// VAT is worked out once, on items + delivery (delivery takes the goods'
+// rate), rounded to the nearest penny. Minimum order and free delivery
+// are judged on the items as priced, before VAT.
 export function priceBasket(cart: CartItem[], rules: OrderRules): BasketPrice {
   const sub = cart.reduce((s, c) => s + pence(c.price) * c.qty, 0);
   const min = pence(rules.min_order);
@@ -570,10 +613,17 @@ export function priceBasket(cart: CartItem[], rules: OrderRules): BasketPrice {
   const freeAt = rules.free_over ? pence(rules.free_over) : 0;
   const freeDelivery = fee > 0 && freeAt > 0 && sub >= freeAt;
   const delivery = freeDelivery ? 0 : fee;
+  const net = sub + delivery;
+  const rate = rules.vat_rate || 0;
+  const vat = rate <= 0 ? 0 : rules.vat_inclusive ? Math.round(net * rate / (100 + rate)) : Math.round(net * rate / 100);
+  const total = rules.vat_inclusive ? net : net + vat;
   return {
     subtotal: sub / 100,
     delivery: delivery / 100,
-    total: (sub + delivery) / 100,
+    vat: vat / 100,
+    vatRate: rules.vat_rate,
+    vatIncluded: rules.vat_inclusive,
+    total: total / 100,
     meetsMinimum: sub >= min,
     shortfall: Math.max(0, min - sub) / 100,
     freeDelivery,
@@ -581,9 +631,16 @@ export function priceBasket(cart: CartItem[], rules: OrderRules): BasketPrice {
   };
 }
 
-// The line under the price list — nobody should meet the minimum
-// for the first time at the checkout.
+// The line under the menu — nobody should meet the minimum, or VAT on
+// top of the prices, for the first time at the checkout.
 function rulesNote(r: OrderRules) {
+  const vat = r.vat_rate && !r.vat_inclusive ? `Prices exclude VAT (${r.vat_rate}% added at checkout)` : '';
+  const base = deliveryNote(r);
+  if (!vat) return base;
+  return base ? `${base} · ${vat}` : `🧾 ${vat}`;
+}
+
+function deliveryNote(r: OrderRules) {
   const bits: string[] = [];
   if (r.min_order > 0) bits.push(`Minimum order ${money(r.min_order)}`);
   if (r.delivery_fee > 0) {
@@ -628,9 +685,11 @@ async function sendCartReview(ctx: BotContext, data: BotState, known?: OrderRule
     // Items only: delivery doesn't count towards the minimum, so it
     // stays off this message and "add £X more" is easy to follow.
     const fee = rules.delivery_fee > 0;
+    const vatOnTop = (rules.vat_rate || 0) > 0 && !rules.vat_inclusive;
+    const before = [vatOnTop ? 'VAT' : '', fee ? 'delivery' : ''].filter(Boolean).join(' and ');
     const body = fitted(n =>
-      `${itemLines(data.cart, n)}\n\n*${fee ? 'Subtotal' : 'Total'}: ${money(price.subtotal)}*\n\n` +
-      `Our minimum order is *${money(rules.min_order)}*${fee ? ' before delivery' : ''}. ` +
+      `${itemLines(data.cart, n)}\n\n*${fee || vatOnTop ? 'Subtotal' : 'Total'}: ${money(price.subtotal)}*\n\n` +
+      `Our minimum order is *${money(rules.min_order)}*${before ? ` before ${before}` : ''}. ` +
       `Add *${money(price.shortfall)}* more to place your order.`);
     const wamid = await sendButtons(ctx.channel, ctx.customerPhone, body, [
       { id: 'cart_add', title: 'Add more' },
@@ -649,8 +708,7 @@ async function sendCartReview(ctx: BotContext, data: BotState, known?: OrderRule
     { id: 'cart_confirm', title: 'Place order' },
     { id: 'cart_cancel', title: 'Cancel' },
   ], { header: '🧺 Your basket' });
-  const incl = price.delivery > 0 ? ` incl. ${money(price.delivery)} delivery` : '';
-  await ctx.logOutbound(`[Basket] ${cartLines(data.cart)} - total ${money(price.total)}${incl}`, wamid);
+  await ctx.logOutbound(`[Basket] ${cartLines(data.cart)} - total ${money(price.total)}${inclText(price)}`, wamid);
 }
 
 // ── delivery address ─────────────────────────────────────────
@@ -796,6 +854,16 @@ async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules,
   if (price.delivery > 0) {
     await pool.query('UPDATE orders SET delivery_fee = ? WHERE id = ?', [price.delivery, orderId]);
   }
+  // The same for VAT: only VAT-registered shops (which need migrate_v10
+  // to have a rate at all) ever run this.
+  if (price.vatRate !== null) {
+    try {
+      await pool.query('UPDATE orders SET vat_rate = ?, vat_amount = ?, vat_included = ? WHERE id = ?',
+        [price.vatRate, price.vat, price.vatIncluded ? 1 : 0, orderId]);
+    } catch (e: any) {
+      console.error('⚠️ VAT not saved on the order (has migrate_v10 run?):', e.message);
+    }
+  }
 
   for (const item of data.cart) {
     await pool.query(
@@ -819,8 +887,11 @@ async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules,
   const deliverTo = where.address ? `\n\n📍 *Deliver to:* ${where.address}` : '';
 
   // ── Payment link (Stripe) — delivery is its own line at checkout ──
+  // VAT added on top is a line of its own too, so Stripe charges the same
+  // total the customer was shown. (VAT already in the prices is in them.)
   const payItems = data.cart.map(c => ({ name: c.name, qty: c.qty, price: c.price }));
   if (price.delivery > 0) payItems.push({ name: 'Delivery', qty: 1, price: price.delivery });
+  if (price.vat > 0 && !price.vatIncluded) payItems.push({ name: `VAT (${price.vatRate}%)`, qty: 1, price: price.vat });
   const link = await createCheckoutForMerchant(ctx.merchantId, {
     orderNo, orderId,
     items: payItems,
@@ -868,6 +939,7 @@ async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules,
   ctx.emit('order:new', {
     id: orderId, order_no: orderNo, customer_id: ctx.customerId,
     total_amount: total, delivery_fee: price.delivery,
+    vat_rate: price.vatRate, vat_amount: price.vat, vat_included: price.vatIncluded,
     status: 'received', payment_status: 'unpaid',
     payment_link: link?.url || null,
     delivery_address: where.address, delivery_pin: where.pin,
@@ -875,7 +947,7 @@ async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules,
   });
 
   // The log names the postcode only; the full address stays in the database.
-  const incl = price.delivery > 0 ? ` incl. ${money(price.delivery)} delivery` : '';
+  const incl = inclText(price);
   const pc = where.address?.match(POSTCODE);
   const to = pc ? ` · to ${`${pc[1]} ${pc[2]}`.toUpperCase()}` : where.address ? ' · address given' : ' · no address';
   console.log(`🧾 [merchant ${ctx.merchantId}] ORDER ${orderNo} — ${money(total)}${incl} (${data.cart.length} items)${link ? ' + payment link' : ''}${to}`);

@@ -633,11 +633,25 @@ app.get('/api/orders/real', async (req: AuthedRequest, res: Response) => {
         addressWarned = true;
       }
     }
+    // VAT the same way (migrate_v10); orders from before VAT simply have none.
+    const vatBy: Record<number, any> = {};
+    if (orders.length) {
+      try {
+        const [v]: any = await pool.query(
+          'SELECT id, vat_rate, vat_amount, vat_included FROM orders WHERE id IN (?)',
+          [orders.map((o: any) => o.id)]
+        );
+        for (const x of v) vatBy[x.id] = x;
+      } catch { /* not migrated yet */ }
+    }
     res.json(orders.map(({ payment_ref, ...o }: any) => ({
       ...o,
       pay_online: Boolean(payment_ref), // the customer was sent a Pay button
       delivery_address: where[o.id]?.delivery_address || null,
       delivery_pin: where[o.id]?.delivery_pin || null,
+      vat_rate: vatBy[o.id]?.vat_rate === null || vatBy[o.id]?.vat_rate === undefined ? null : Number(vatBy[o.id].vat_rate),
+      vat_amount: Number(vatBy[o.id]?.vat_amount || 0),
+      vat_included: vatBy[o.id]?.vat_included === null || vatBy[o.id]?.vat_included === undefined ? null : Number(vatBy[o.id].vat_included) === 1,
       items: byOrder[o.id] || [],
     })));
   } catch (error) {
@@ -882,13 +896,43 @@ function rulesJson(r: any) {
   };
 }
 
+// VAT: one of the UK rates, or null for "not VAT registered" (the
+// default). prices_include_vat says whether product prices already
+// include it (shops selling to the public) or it's added at checkout.
+const VAT_RATES = [0, 5, 20];
+function vatJson(r: any) {
+  const rate = r?.vat_rate === null || r?.vat_rate === undefined ? null : Number(r.vat_rate);
+  return {
+    vat_rate: rate !== null && VAT_RATES.includes(rate) ? rate : null,
+    prices_include_vat: Number(r?.prices_include_vat ?? 1) !== 0,
+    vat_available: true,
+  };
+}
+// From a Settings save: null when VAT wasn't sent (leave it as it is),
+// 'bad' when the rate isn't a UK one.
+function vatFrom(body: any): { vat_rate: number | null; prices_include_vat: boolean } | null | 'bad' {
+  if (!body || !('vat_rate' in body)) return null;
+  const raw = body.vat_rate;
+  const rate = raw === null || raw === '' ? null : Number(raw);
+  if (rate !== null && !VAT_RATES.includes(rate)) return 'bad';
+  return { vat_rate: rate, prices_include_vat: body.prices_include_vat !== false && body.prices_include_vat !== 0 };
+}
+
 app.get('/api/order-rules', async (req: AuthedRequest, res: Response) => {
   try {
     const [rows]: any = await pool.query(
       'SELECT min_order_value, delivery_fee, free_delivery_over FROM merchants WHERE id = ?',
       [req.merchantId]
     );
-    res.json(rulesJson(rows[0]));
+    const out: any = rulesJson(rows[0]);
+    // Its own query: before migrate_v10 the rest still loads, without VAT.
+    try {
+      const [v]: any = await pool.query('SELECT vat_rate, prices_include_vat FROM merchants WHERE id = ?', [req.merchantId]);
+      Object.assign(out, vatJson(v[0]));
+    } catch {
+      out.vat_available = false;
+    }
+    res.json(out);
   } catch (e: any) {
     console.error('Error fetching order rules:', e.message);
     res.status(500).json({ error: 'Failed to fetch order rules' });
@@ -902,15 +946,25 @@ app.put('/api/order-rules', async (req: AuthedRequest, res: Response) => {
   if ([min, fee, free].some(v => Number.isNaN(v))) {
     return res.status(400).json({ error: `Please use amounts between £0 and £${RULE_MAX.toLocaleString('en-GB')}.` });
   }
+  const vat = vatFrom(req.body);
+  if (vat === 'bad') {
+    return res.status(400).json({ error: 'VAT can be 0%, 5% or 20% (the UK rates), or not VAT registered.' });
+  }
   try {
     await pool.query(
       'UPDATE merchants SET min_order_value = ?, delivery_fee = ?, free_delivery_over = ? WHERE id = ?',
       [min || 0, fee || 0, free || null, req.merchantId]
     );
+    if (vat) {
+      await pool.query('UPDATE merchants SET vat_rate = ?, prices_include_vat = ? WHERE id = ?',
+        [vat.vat_rate, vat.prices_include_vat ? 1 : 0, req.merchantId]);
+      console.log(`🧾 [merchant ${req.merchantId}] VAT: ` + (vat.vat_rate === null ? 'not VAT registered'
+        : `${vat.vat_rate}%, ${vat.prices_include_vat ? 'included in prices' : 'added at checkout'}`));
+    }
     const saved = rulesJson({ min_order_value: min, delivery_fee: fee, free_delivery_over: free });
     const freeTxt = saved.free_delivery_over ? `, free over £${saved.free_delivery_over.toFixed(2)}` : '';
     console.log(`\ud83e\uddfe [merchant ${req.merchantId}] order rules: minimum £${saved.min_order_value.toFixed(2)}, delivery £${saved.delivery_fee.toFixed(2)}${freeTxt}`);
-    res.json({ success: true, ...saved });
+    res.json({ success: true, ...saved, ...(vat ? vatJson(vat) : {}) });
   } catch (e: any) {
     console.error('Error saving order rules:', e.message);
     res.status(500).json({ error: 'Failed to save order rules' });
