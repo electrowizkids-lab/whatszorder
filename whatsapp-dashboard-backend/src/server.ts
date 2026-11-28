@@ -19,8 +19,9 @@ import jwt from 'jsonwebtoken';
 import Stripe from 'stripe';
 import pool, { testDbConnection } from './db';
 import { authRouter, requireAuth, AuthedRequest } from './auth';
-import { channelByPhoneNumberId, channelByMerchantId, sendText, Channel, platformNumberDigits } from './wa';
-import { handleIncomingMessage, pauseBot, sendFallbackFor } from './bot';
+import { channelByPhoneNumberId, channelByMerchantId, sendText, sendCtaUrl, Channel, platformNumberDigits } from './wa';
+import { handleIncomingMessage, pauseBot, sendFallbackFor, keepFallback } from './bot';
+import { receiptRoute, ensureReceiptToken, receiptUrl, vatLinesOf, vatNumberFrom, formatVatNumber, addressFrom } from './receipt';
 import { cardRoute, drawnCardsProblem } from './cards';
 import { handlePartnerAdded, handleAccountUpdateOther, onboardingConfigProblems } from './onboarding';
 import { verifyStripeEvent, webhookSecretForOrder, saveStripeAccount, getStripeAccount } from './stripe';
@@ -148,6 +149,7 @@ app.get('/ping', (_req: Request, res: Response) => {
 // here, the moment the menu is sent. Signed links only (see cards.ts).
 // ─────────────────────────────────────────────────────────────
 app.get('/card/:sig/:file', cardRoute);
+app.get('/receipt/:token', receiptRoute);
 
 // ─────────────────────────────────────────────────────────────
 // EMBEDDED SIGNUP RETURN PAGE
@@ -411,6 +413,39 @@ async function notifyCustomer(merchantId: number, customerId: number, phone: str
   }
 }
 
+// "Payment received", with a 🧾 View receipt button that opens the order's
+// receipt page (receipt.ts). If the button can't be sent, or the
+// customer's WhatsApp can't show it, the link goes as plain text instead.
+// Without migrate_v11, or a public address for this server, it's the
+// message on its own, as before.
+async function sendPaidMessage(merchantId: number, customerId: number, phone: string, orderId: number, text: string, what: string) {
+  const channel = await channelByMerchantId(merchantId);
+  if (!channel) return;
+  const token = await ensureReceiptToken(orderId);
+  const url = token ? receiptUrl(token) : null;
+  try {
+    if (!url) {
+      const wamid = await sendText(channel, phone, text);
+      await saveMessage(merchantId, customerId, 'outbound', text, wamid);
+      return;
+    }
+    const asText = `${text}\n\n🧾 Your receipt: ${url}`;
+    let wamid: string | null = null;
+    try {
+      wamid = await sendCtaUrl(channel, phone, { body: text, buttonText: '🧾 View receipt', url });
+      keepFallback(wamid, `[merchant ${merchantId}] The receipt button`, async () => {
+        await saveMessage(merchantId, customerId, 'outbound', asText, await sendText(channel, phone, asText));
+      });
+    } catch (e: any) {
+      console.error('❌ Receipt button failed, sending the link as text:', e.message);
+      wamid = await sendText(channel, phone, asText);
+    }
+    await saveMessage(merchantId, customerId, 'outbound', asText, wamid);
+  } catch (e: any) {
+    console.error(`❌ ${what} message failed:`, e.message);
+  }
+}
+
 // Stop an order's Pay button working: the order was cancelled, or it was
 // paid some other way, so a second payment mustn't be possible. Best
 // effort: a session that's already paid or expired is simply left alone.
@@ -496,16 +531,8 @@ app.post('/webhook/stripe', async (req: Request, res: Response) => {
       return;
     }
 
-    const channel = await channelByMerchantId(order.merchant_id);
-    if (channel) {
-      const txt = `\u2705 Payment received for order *${order.order_no}*. Your order is confirmed \u2014 we\u2019ll keep you posted as it\u2019s prepared. Thank you!`;
-      try {
-        const wamid = await sendText(channel, order.whatsapp_id, txt);
-        await saveMessage(order.merchant_id, order.customer_id, 'outbound', txt, wamid);
-      } catch (e: any) {
-        console.error('❌ Paid-notification failed:', e.message);
-      }
-    }
+    const txt = `\u2705 Payment received for order *${order.order_no}*. Your order is confirmed \u2014 we\u2019ll keep you posted as it\u2019s prepared. Thank you!`;
+    await sendPaidMessage(order.merchant_id, order.customer_id, order.whatsapp_id, order.id, txt, 'Paid-notification');
     console.log(`💰 [merchant ${order.merchant_id}] PAYMENT received for ${order.order_no}`);
   } catch (e) {
     console.error('❌ Stripe webhook error:', e);
@@ -644,6 +671,24 @@ app.get('/api/orders/real', async (req: AuthedRequest, res: Response) => {
         for (const x of v) vatBy[x.id] = x;
       } catch { /* not migrated yet */ }
     }
+    // VAT by rate and the receipt link (migrate_v11). A paid order from
+    // before then gets its receipt key the first time it's listed.
+    const extra: Record<number, any> = {};
+    if (orders.length) {
+      try {
+        const [x]: any = await pool.query(
+          'SELECT id, vat_breakdown, receipt_token FROM orders WHERE id IN (?)',
+          [orders.map((o: any) => o.id)]
+        );
+        for (const e of x) extra[e.id] = e;
+        for (const o of orders) {
+          if (o.payment_status === 'paid' && extra[o.id] && !extra[o.id].receipt_token) {
+            extra[o.id].receipt_token = await ensureReceiptToken(o.id);
+          }
+        }
+      } catch { /* not migrated yet */ }
+    }
+    const sum = (its: any[]) => its.reduce((s, it) => s + Number(it.line_total), 0);
     res.json(orders.map(({ payment_ref, ...o }: any) => ({
       ...o,
       pay_online: Boolean(payment_ref), // the customer was sent a Pay button
@@ -652,6 +697,8 @@ app.get('/api/orders/real', async (req: AuthedRequest, res: Response) => {
       vat_rate: vatBy[o.id]?.vat_rate === null || vatBy[o.id]?.vat_rate === undefined ? null : Number(vatBy[o.id].vat_rate),
       vat_amount: Number(vatBy[o.id]?.vat_amount || 0),
       vat_included: vatBy[o.id]?.vat_included === null || vatBy[o.id]?.vat_included === undefined ? null : Number(vatBy[o.id].vat_included) === 1,
+      vat_lines: vatLinesOf({ ...o, ...vatBy[o.id], ...extra[o.id] }, sum(byOrder[o.id] || [])),
+      receipt_url: extra[o.id]?.receipt_token ? receiptUrl(extra[o.id].receipt_token, req) : null,
       items: byOrder[o.id] || [],
     })));
   } catch (error) {
@@ -758,7 +805,7 @@ app.post('/api/orders/real/:id/paid', async (req: AuthedRequest, res: Response) 
     }
     await closeCheckout(req.merchantId!, order.payment_ref);
     emitToMerchant(req.merchantId!, 'order:paid', { id: order.id, order_no: order.order_no, total_amount: order.total_amount });
-    await notifyCustomer(req.merchantId!, order.customer_id, order.whatsapp_id,
+    await sendPaidMessage(req.merchantId!, order.customer_id, order.whatsapp_id, order.id,
       order.payment_ref
         ? `✅ Payment received for order *${order.order_no}*. Your order is confirmed — we’ll keep you posted as it’s prepared. Thank you!`
         : `✅ Payment received for order *${order.order_no}*. Thank you!`,
@@ -799,6 +846,15 @@ app.get('/api/products', async (req: AuthedRequest, res: Response) => {
       'SELECT id, parent_id, name, unit, price, image_url, active, sort_order FROM products WHERE merchant_id = ? ORDER BY sort_order, id',
       [req.merchantId]
     );
+    // Each product's own VAT rate (null = the shop's rate), in a query of
+    // its own: before migrate_v11 the list loads without it, and the
+    // dashboard doesn't offer the choice.
+    try {
+      const [v]: any = await pool.query('SELECT id, vat_rate FROM products WHERE merchant_id = ?', [req.merchantId]);
+      const rate: Record<number, number | null> = {};
+      for (const x of v) rate[x.id] = x.vat_rate === null ? null : Number(x.vat_rate);
+      for (const r of rows) r.vat_rate = rate[r.id] ?? null;
+    } catch { /* not migrated yet */ }
     res.json(rows);
   } catch (e) {
     console.error('Error fetching products:', e);
@@ -845,13 +901,32 @@ app.patch('/api/products/:id', async (req: AuthedRequest, res: Response) => {
   for (const f of allowed) {
     if (req.body[f] !== undefined) { sets.push(`${f} = ?`); vals.push(req.body[f]); }
   }
-  if (!sets.length) return res.status(400).json({ error: 'Nothing to update' });
-  vals.push(req.params.id, req.merchantId);
+  // VAT: null = the shop's rate, else one of the UK rates (migrate_v11).
+  const vatGiven = req.body && 'vat_rate' in req.body;
+  const vatRaw = vatGiven ? req.body.vat_rate : undefined;
+  const vat = vatRaw === null || vatRaw === '' ? null : Number(vatRaw);
+  if (vatGiven && vat !== null && !VAT_RATES.includes(vat)) {
+    return res.status(400).json({ error: 'VAT can be 0%, 5% or 20% (the UK rates), or the shop’s rate.' });
+  }
+  if (!sets.length && !vatGiven) return res.status(400).json({ error: 'Nothing to update' });
   try {
-    const [result]: any = await pool.query(
-      `UPDATE products SET ${sets.join(', ')} WHERE id = ? AND merchant_id = ?`, vals
-    );
-    if (result.affectedRows === 0) return res.status(404).json({ error: 'Not found' });
+    if (sets.length) {
+      const [result]: any = await pool.query(
+        `UPDATE products SET ${sets.join(', ')} WHERE id = ? AND merchant_id = ?`, [...vals, req.params.id, req.merchantId]
+      );
+      if (result.affectedRows === 0) return res.status(404).json({ error: 'Not found' });
+    }
+    if (vatGiven) {
+      const [own]: any = await pool.query('SELECT id FROM products WHERE id = ? AND merchant_id = ?', [req.params.id, req.merchantId]);
+      if (!own.length) return res.status(404).json({ error: 'Not found' });
+      try {
+        await pool.query('UPDATE products SET vat_rate = ? WHERE id = ? AND merchant_id = ?', [vat, req.params.id, req.merchantId]);
+      } catch (e: any) {
+        console.error('⚠️ VAT per product not saved (has migrate_v11 run?):', e.message);
+        return res.status(409).json({ error: 'VAT per product isn’t switched on yet (the database needs migrate_v11).' });
+      }
+      console.log(`🧾 [merchant ${req.merchantId}] product ${req.params.id} VAT: ${vat === null ? 'the shop’s rate' : `${vat}%`}`);
+    }
     res.json({ success: true });
   } catch (e) {
     console.error('Error updating product:', e);
@@ -917,6 +992,15 @@ function vatFrom(body: any): { vat_rate: number | null; prices_include_vat: bool
   if (rate !== null && !VAT_RATES.includes(rate)) return 'bad';
   return { vat_rate: rate, prices_include_vat: body.prices_include_vat !== false && body.prices_include_vat !== 0 };
 }
+// The shop's details for receipts: its VAT number and address.
+function receiptJson(r: any) {
+  return {
+    vat_number: r?.vat_number || null,
+    vat_number_display: formatVatNumber(r?.vat_number),
+    business_address: r?.business_address || null,
+    receipts_available: true,
+  };
+}
 
 app.get('/api/order-rules', async (req: AuthedRequest, res: Response) => {
   try {
@@ -931,6 +1015,13 @@ app.get('/api/order-rules', async (req: AuthedRequest, res: Response) => {
       Object.assign(out, vatJson(v[0]));
     } catch {
       out.vat_available = false;
+    }
+    // What the receipts show about the shop (migrate_v11), the same way.
+    try {
+      const [m]: any = await pool.query('SELECT vat_number, business_address FROM merchants WHERE id = ?', [req.merchantId]);
+      Object.assign(out, receiptJson(m[0]));
+    } catch {
+      out.receipts_available = false;
     }
     res.json(out);
   } catch (e: any) {
@@ -950,6 +1041,14 @@ app.put('/api/order-rules', async (req: AuthedRequest, res: Response) => {
   if (vat === 'bad') {
     return res.status(400).json({ error: 'VAT can be 0%, 5% or 20% (the UK rates), or not VAT registered.' });
   }
+  const vatNo = req.body && 'vat_number' in req.body ? vatNumberFrom(req.body.vat_number) : undefined;
+  if (vatNo === 'bad') {
+    return res.status(400).json({ error: 'That isn’t a UK VAT number. It’s GB followed by 9 digits, like GB 123 4567 89.' });
+  }
+  const address = req.body && 'business_address' in req.body ? addressFrom(req.body.business_address) : undefined;
+  if (address === 'bad') {
+    return res.status(400).json({ error: 'Please keep the address under 300 characters.' });
+  }
   try {
     await pool.query(
       'UPDATE merchants SET min_order_value = ?, delivery_fee = ?, free_delivery_over = ? WHERE id = ?',
@@ -961,10 +1060,25 @@ app.put('/api/order-rules', async (req: AuthedRequest, res: Response) => {
       console.log(`🧾 [merchant ${req.merchantId}] VAT: ` + (vat.vat_rate === null ? 'not VAT registered'
         : `${vat.vat_rate}%, ${vat.prices_include_vat ? 'included in prices' : 'added at checkout'}`));
     }
+    // The receipt details, each only when sent (older dashboards don't).
+    const shopSets: string[] = [], shopVals: any[] = [];
+    if (vatNo !== undefined) { shopSets.push('vat_number = ?'); shopVals.push(vatNo); }
+    if (address !== undefined) { shopSets.push('business_address = ?'); shopVals.push(address); }
+    if (shopSets.length) {
+      await pool.query(`UPDATE merchants SET ${shopSets.join(', ')} WHERE id = ?`, [...shopVals, req.merchantId]);
+      console.log(`🧾 [merchant ${req.merchantId}] receipts: ` + [
+        vatNo !== undefined ? (vatNo ? `VAT no. ${formatVatNumber(vatNo)}` : 'no VAT number') : '',
+        address !== undefined ? (address ? 'address saved' : 'no address') : '',
+      ].filter(Boolean).join(', '));
+    }
     const saved = rulesJson({ min_order_value: min, delivery_fee: fee, free_delivery_over: free });
     const freeTxt = saved.free_delivery_over ? `, free over £${saved.free_delivery_over.toFixed(2)}` : '';
     console.log(`\ud83e\uddfe [merchant ${req.merchantId}] order rules: minimum £${saved.min_order_value.toFixed(2)}, delivery £${saved.delivery_fee.toFixed(2)}${freeTxt}`);
-    res.json({ success: true, ...saved, ...(vat ? vatJson(vat) : {}) });
+    res.json({
+      success: true, ...saved, ...(vat ? vatJson(vat) : {}),
+      ...(vatNo !== undefined ? { vat_number: vatNo, vat_number_display: formatVatNumber(vatNo) } : {}),
+      ...(address !== undefined ? { business_address: address } : {}),
+    });
   } catch (e: any) {
     console.error('Error saving order rules:', e.message);
     res.status(500).json({ error: 'Failed to save order rules' });
