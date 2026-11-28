@@ -2,12 +2,14 @@
 // ─────────────────────────────────────────────────────────────
 // Flow: "hi" / "menu" ─▶ swipeable photo cards (🛒 Add · ℹ️ Details)
 // ─▶ How many? [1] [2] [5] or a typed number ─▶ basket (Add more ·
-// Place order · Cancel) ─▶ order saved ➜ a "💳 Pay £X" button when
-// the shop has Stripe connected ➜ Stripe's webhook marks it PAID.
-// The classic list menu is always one tap away, and it is what goes
-// out whenever the cards can't be sent.
+// Place order · Cancel) ─▶ delivery address (their last one in a tap,
+// or typed with a postcode, then ✅ Deliver here) ─▶ order saved ➜ a
+// "💳 Pay £X" button when the shop has Stripe connected ➜ Stripe's
+// webhook marks it PAID. The classic list menu is always one tap
+// away, and it is what goes out whenever the cards can't be sent.
 // ─────────────────────────────────────────────────────────────
 import pool from './db';
+import crypto from 'crypto';
 import { Channel, sendText, sendList, sendButtons, ListSection, sendCarousel, sendCtaUrl, MediaRef } from './wa';
 import { createCheckoutForMerchant } from './stripe';
 import { productCardUrl } from './cards';
@@ -53,6 +55,12 @@ type BotState = {
   pending: Omit<CartItem, 'qty'> | null;
   // Items picked in the Flow that still need a quantity, asked one by one
   queue?: Omit<CartItem, 'qty'>[];
+  // Checkout: the address waiting for the customer's ✅, whether it is
+  // their saved one, a location pin sent during checkout, when we asked.
+  address?: string | null;
+  addrSaved?: boolean;
+  pin?: string | null;
+  addrAt?: number;
 };
 
 export type BotContext = {
@@ -486,11 +494,21 @@ const W = 30; // safe monospace width on a phone
 const BASKET_MAX_LINES = 15;
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
 
-function itemLines(cart: CartItem[]): string {
-  const lines = cart.slice(0, BASKET_MAX_LINES)
+function itemLines(cart: CartItem[], max = BASKET_MAX_LINES): string {
+  const lines = cart.slice(0, max)
     .map(c => `• ${c.qty} × ${clip(c.name, 60)} — ${money(c.qty * c.price)}`);
-  if (cart.length > BASKET_MAX_LINES) lines.push(`• …and ${cart.length - BASKET_MAX_LINES} more`);
+  if (cart.length > max) lines.push(`• …and ${cart.length - max} more`);
   return lines.join('\n');
+}
+
+// Button and Pay messages stop at 1024 characters. A long basket shows
+// fewer lines rather than lose its total off the end.
+function fitted(build: (maxLines: number) => string, limit = 1024): string {
+  for (const n of [BASKET_MAX_LINES, 10, 6, 3, 1]) {
+    const body = build(n);
+    if (body.length <= limit) return body;
+  }
+  return build(1).slice(0, limit);
 }
 
 // Subtotal and Delivery only appear when the shop charges delivery.
@@ -610,10 +628,10 @@ async function sendCartReview(ctx: BotContext, data: BotState, known?: OrderRule
     // Items only: delivery doesn't count towards the minimum, so it
     // stays off this message and "add £X more" is easy to follow.
     const fee = rules.delivery_fee > 0;
-    const body =
-      `${itemLines(data.cart)}\n\n*${fee ? 'Subtotal' : 'Total'}: ${money(price.subtotal)}*\n\n` +
+    const body = fitted(n =>
+      `${itemLines(data.cart, n)}\n\n*${fee ? 'Subtotal' : 'Total'}: ${money(price.subtotal)}*\n\n` +
       `Our minimum order is *${money(rules.min_order)}*${fee ? ' before delivery' : ''}. ` +
-      `Add *${money(price.shortfall)}* more to place your order.`;
+      `Add *${money(price.shortfall)}* more to place your order.`);
     const wamid = await sendButtons(ctx.channel, ctx.customerPhone, body, [
       { id: 'cart_add', title: 'Add more' },
       { id: 'cart_cancel', title: 'Cancel' },
@@ -622,10 +640,10 @@ async function sendCartReview(ctx: BotContext, data: BotState, known?: OrderRule
     return;
   }
 
-  const body =
-    `${itemLines(data.cart)}\n\n${totalsLines(price)}` +
+  const body = fitted(n =>
+    `${itemLines(data.cart, n)}\n\n${totalsLines(price)}` +
     (price.toFreeDelivery > 0 ? `\n\n🚚 Add ${money(price.toFreeDelivery)} more for *free delivery*.` : '') +
-    `\n\nReady to place the order?`;
+    `\n\nReady to place the order?`);
   const wamid = await sendButtons(ctx.channel, ctx.customerPhone, body, [
     { id: 'cart_add', title: 'Add more' },
     { id: 'cart_confirm', title: 'Place order' },
@@ -635,7 +653,133 @@ async function sendCartReview(ctx: BotContext, data: BotState, known?: OrderRule
   await ctx.logOutbound(`[Basket] ${cartLines(data.cart)} - total ${money(price.total)}${incl}`, wamid);
 }
 
-async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules) {
+// ── delivery address ─────────────────────────────────────────
+// Asked after Place order, before anything is saved. The customer taps
+// their last address, or types one; a typed address needs a UK
+// postcode, so a stray chat message can't turn into an address. Either
+// way they confirm it with ✅ Deliver here, and only that tap places
+// the order. A location pin sent along the way is kept for the driver.
+// The address is remembered on the customer for next time. Before
+// migrate_v9 nothing can be stored, but orders still go through and
+// the address is in the chat for the shop to see.
+const POSTCODE = /\b([A-Z]{1,2}\d[A-Z\d]?)\s*(\d[A-Z]{2})\b/i;
+const ADDRESS_WAIT_MS = 30 * 60 * 1000; // after this, typing is just chatting again
+const BACK_TO_BASKET = { id: 'menu:basket', title: '🧺 Back to basket' };
+
+// One tidy line with the postcode in capitals: "Flat 2, 12 High St, London E1 6AN".
+function tidyAddress(text: string) {
+  let address = text.replace(/\s*\n+\s*/g, ', ').replace(/\s{2,}/g, ' ').replace(/(,\s*)+,/g, ',').trim().slice(0, 300);
+  const m = address.match(POSTCODE);
+  if (m) address = address.replace(m[0], `${m[1]} ${m[2]}`.toUpperCase());
+  const rest = m ? address.replace(`${m[1]} ${m[2]}`.toUpperCase(), '') : address;
+  return { address, hasPostcode: Boolean(m), hasStreet: rest.replace(/[^a-z0-9]/gi, '').length >= 4 };
+}
+
+// The ✅ button carries a fingerprint of the address it showed, so an
+// old button can never send an order to a different address.
+const addressButtonId = (address: string) =>
+  'addr_ok:' + crypto.createHash('sha1').update(address).digest('hex').slice(0, 10);
+
+async function savedAddress(customerId: number): Promise<{ address: string; pin: string | null } | null> {
+  try {
+    const [rows]: any = await pool.query('SELECT delivery_address, delivery_pin FROM customers WHERE id = ?', [customerId]);
+    return rows[0]?.delivery_address ? { address: rows[0].delivery_address, pin: rows[0].delivery_pin || null } : null;
+  } catch (e: any) {
+    console.error('⚠️ Saved addresses unavailable (has migrate_v9 run?):', e.message);
+    return null;
+  }
+}
+
+// Place order → the address step. Offers the last address if there is one.
+async function askAddress(ctx: BotContext, data: BotState, offerSaved = true) {
+  const saved = offerSaved ? await savedAddress(ctx.customerId) : null;
+  data.pending = null;
+  data.address = saved?.address || null;
+  data.addrSaved = Boolean(saved);
+  if (offerSaved) data.pin = null; // "Change address" keeps a pin they already sent
+  data.addrAt = Date.now();
+  await setState(ctx.customerId, 'ADDR_WAIT', data);
+  if (saved) {
+    await confirmAddress(ctx, data);
+    return;
+  }
+  const body =
+    `Please type your full address with postcode.\n_e.g. Flat 2, 12 High Street, London E1 6AN_\n\n` +
+    `Add delivery notes too if you like, such as a door code.`;
+  const wamid = await sendButtons(ctx.channel, ctx.customerPhone, body, [BACK_TO_BASKET], { header: '📍 Where should we deliver?' });
+  await ctx.logOutbound('[Asked for the delivery address]', wamid);
+}
+
+async function confirmAddress(ctx: BotContext, data: BotState) {
+  const address = data.address || '';
+  const body =
+    `*Deliver to:*\n${address}` + (data.pin ? '\n📍 Location pin added' : '') +
+    `\n\n${data.addrSaved ? 'Shall we deliver your order here?' : 'Is this right?'}`;
+  const wamid = await sendButtons(ctx.channel, ctx.customerPhone, body, [
+    { id: addressButtonId(address), title: '✅ Deliver here' },
+    { id: 'addr_new', title: '✏️ Change address' },
+    BACK_TO_BASKET,
+  ], { header: '📍 Delivery address' });
+  await ctx.logOutbound(`[Deliver here?] ${address}`, wamid);
+}
+
+// Something typed while we wait for the address.
+async function takeAddress(ctx: BotContext, data: BotState, text: string) {
+  const { address, hasPostcode, hasStreet } = tidyAddress(text);
+  if (!hasPostcode || !hasStreet) {
+    const ask = !hasPostcode
+      ? 'I couldn’t find a postcode in that. Please send your full address *with the postcode*, e.g. _12 High Street, London E1 6AN_.'
+      : 'Thanks! Please add your house number and street too, e.g. _12 High Street, London E1 6AN_.';
+    const wamid = await sendButtons(ctx.channel, ctx.customerPhone, ask, [BACK_TO_BASKET]);
+    await ctx.logOutbound(ask, wamid);
+    return;
+  }
+  data.address = address;
+  data.addrSaved = false;
+  data.addrAt = Date.now();
+  await setState(ctx.customerId, 'ADDR_WAIT', data);
+  await confirmAddress(ctx, data);
+}
+
+// A location pin sent while we wait for the address.
+async function takePin(ctx: BotContext, data: BotState, loc: any) {
+  const lat = Number(loc?.latitude), lng = Number(loc?.longitude);
+  if (Number.isFinite(lat) && Number.isFinite(lng)) data.pin = `${lat.toFixed(6)},${lng.toFixed(6)}`;
+  data.addrAt = Date.now();
+  await setState(ctx.customerId, 'ADDR_WAIT', data);
+  if (data.address) {
+    await confirmAddress(ctx, data);
+    return;
+  }
+  const near = [loc?.name, loc?.address].filter(Boolean).join(', ').slice(0, 200);
+  const ask =
+    `📍 Thanks, got your location${near ? ` (${near})` : ''}. ` +
+    `Please also type your house or flat number, street and postcode, so the driver can find the door.`;
+  const wamid = await sendButtons(ctx.channel, ctx.customerPhone, ask, [BACK_TO_BASKET]);
+  await ctx.logOutbound(ask, wamid);
+}
+
+// ✅ Deliver here → the order. Basket and minimum are checked again:
+// either may have changed since Place order was tapped.
+async function placeOrder(ctx: BotContext, data: BotState) {
+  if (data.cart.length === 0) {
+    await sendMenu(ctx, data);
+    return;
+  }
+  const rules = await getOrderRules(ctx.merchantId);
+  if (!priceBasket(data.cart, rules).meetsMinimum) {
+    await setState(ctx.customerId, 'CART', data);
+    await sendCartReview(ctx, data, rules);
+    return;
+  }
+  let pin = data.pin || null;
+  if (!pin && data.addrSaved) pin = (await savedAddress(ctx.customerId))?.pin || null;
+  await createOrder(ctx, data, rules, { address: data.address || null, pin });
+  await setState(ctx.customerId, 'IDLE', { cart: [], pending: null, queue: [] });
+}
+
+async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules,
+                           where: { address: string | null; pin: string | null } = { address: null, pin: null }) {
   const price = priceBasket(data.cart, rules);
   const total = price.total; // items + delivery: what the customer pays
   const orderNo = `WZ${ctx.merchantId}-${Date.now().toString(36).toUpperCase()}`;
@@ -661,6 +805,19 @@ async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules) {
     );
   }
 
+  // Where it goes, on the order and on the customer for next time. Its
+  // own statements, like delivery_fee above, so an order is never lost
+  // on a database that hasn't had migrate_v9 yet.
+  if (where.address || where.pin) {
+    try {
+      await pool.query('UPDATE orders SET delivery_address = ?, delivery_pin = ? WHERE id = ?', [where.address, where.pin, orderId]);
+      await pool.query('UPDATE customers SET delivery_address = ?, delivery_pin = ? WHERE id = ?', [where.address, where.pin, ctx.customerId]);
+    } catch (e: any) {
+      console.error('⚠️ Delivery address not saved (has migrate_v9 run?):', e.message);
+    }
+  }
+  const deliverTo = where.address ? `\n\n📍 *Deliver to:* ${where.address}` : '';
+
   // ── Payment link (Stripe) — delivery is its own line at checkout ──
   const payItems = data.cart.map(c => ({ name: c.name, qty: c.qty, price: c.price }));
   if (price.delivery > 0) payItems.push({ name: 'Delivery', qty: 1, price: price.delivery });
@@ -676,9 +833,9 @@ async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules) {
     await pool.query('UPDATE orders SET payment_ref = ? WHERE id = ?', [link.id, orderId]);
     // A "Pay £X" button instead of a long link. If WhatsApp won't take
     // the button for any reason, the link goes out as plain text.
-    const body =
-      `${itemLines(data.cart)}\n\n${totalsLines(price, 'To pay')}\n\n` +
-      `Your order is confirmed as soon as payment goes through.`;
+    const body = fitted(n =>
+      `${itemLines(data.cart, n)}\n\n${totalsLines(price, 'To pay')}${deliverTo}\n\n` +
+      `Your order is confirmed as soon as payment goes through.`);
     logText = `🧾 *Order ${orderNo}*\n\n${body}\n\n💳 Pay here: ${link.url}`;
     const asText = logText;
     let sent = false;
@@ -701,7 +858,7 @@ async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules) {
   } else {
     logText =
       `✅ *Order confirmed*\nOrder no: *${orderNo}*\n\n` +
-      `${itemLines(data.cart)}\n\n${totalsLines(price)}\n\n` +
+      `${itemLines(data.cart)}\n\n${totalsLines(price)}${deliverTo}\n\n` +
       `We’ll keep you posted as it’s prepared. Thank you!`;
     wamid = await sendText(ctx.channel, ctx.customerPhone, logText);
   }
@@ -713,17 +870,23 @@ async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules) {
     total_amount: total, delivery_fee: price.delivery,
     status: 'received', payment_status: 'unpaid',
     payment_link: link?.url || null,
+    delivery_address: where.address, delivery_pin: where.pin,
     items: data.cart,
   });
 
+  // The log names the postcode only; the full address stays in the database.
   const incl = price.delivery > 0 ? ` incl. ${money(price.delivery)} delivery` : '';
-  console.log(`🧾 [merchant ${ctx.merchantId}] ORDER ${orderNo} — ${money(total)}${incl} (${data.cart.length} items)${link ? ' + payment link' : ''}`);
+  const pc = where.address?.match(POSTCODE);
+  const to = pc ? ` · to ${`${pc[1]} ${pc[2]}`.toUpperCase()}` : where.address ? ' · address given' : ' · no address';
+  console.log(`🧾 [merchant ${ctx.merchantId}] ORDER ${orderNo} — ${money(total)}${incl} (${data.cart.length} items)${link ? ' + payment link' : ''}${to}`);
 }
 
 // ── entry point: true = bot handled it, false = ordinary chat ─
 export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
   const message = normaliseTap(ctx.message);
   const { state, data } = await getState(ctx.customerId);
+  // Mid-checkout: the next thing they type (or a pin) is their address.
+  const waitingForAddress = state === 'ADDR_WAIT' && Date.now() - (data.addrAt || 0) < ADDRESS_WAIT_MS;
 
   // 0) Is the shop owner handling this conversation themselves?
   // If so the bot stays silent — EXCEPT when the customer explicitly
@@ -732,7 +895,8 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
   // sending its fallback hint. Silence has to be total to be useful.
   if (await isBotPaused(ctx.customerId)) {
     const wakeWord = message.type === 'text' && GREETING.test((message.text?.body || '').trim());
-    const midFlow  = message.type === 'interactive';
+    const midFlow  = message.type === 'interactive' ||
+      (waitingForAddress && (message.type === 'text' || message.type === 'location'));
     if (!wakeWord && !midFlow) {
       console.log(`🤫 Bot paused for customer ${ctx.customerId} — shop owner is replying`);
       return true;
@@ -846,8 +1010,13 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
         return true;
       }
       if (btnId === 'menu:basket') {
-        if (data.cart.length > 0) await sendCartReview(ctx, data);
-        else await sendMenu(ctx, data);
+        if (data.cart.length > 0) {
+          data.pending = null;
+          await setState(ctx.customerId, 'CART', data); // also leaves the address step
+          await sendCartReview(ctx, data);
+        } else {
+          await sendMenu(ctx, data);
+        }
         return true;
       }
       if (btnId.startsWith('menu:')) {
@@ -875,8 +1044,33 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
           await sendCartReview(ctx, data, rules);
           return true;
         }
-        await createOrder(ctx, data, rules);
-        await setState(ctx.customerId, 'IDLE', { cart: [], pending: null, queue: [] });
+        await askAddress(ctx, data); // the order is placed once they confirm where it goes
+        return true;
+      }
+
+      // ── Delivery address: ✅ Deliver here / ✏️ Change address ──
+      if (btnId.startsWith('addr_ok')) {
+        if (data.cart.length === 0) {
+          await sendMenu(ctx, data);
+          return true;
+        }
+        if (state !== 'ADDR_WAIT' || !data.address) {
+          await askAddress(ctx, data); // an old button: start the address step again
+          return true;
+        }
+        if (btnId !== addressButtonId(data.address)) {
+          await confirmAddress(ctx, data); // the address has changed since that button
+          return true;
+        }
+        await placeOrder(ctx, data);
+        return true;
+      }
+      if (btnId === 'addr_new') {
+        if (data.cart.length === 0) {
+          await sendMenu(ctx, data);
+          return true;
+        }
+        await askAddress(ctx, data, false);
         return true;
       }
       if (btnId === 'cart_cancel') {
@@ -920,6 +1114,12 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
       return true;
     }
 
+    // Checkout: this is their address ("menu" still opens the menu).
+    if (waitingForAddress && !wantsMenu) {
+      await takeAddress(ctx, data, text);
+      return true;
+    }
+
     if (GREETING.test(text)) {
       // State first: a one-product shop's menu is a quantity question,
       // and that sets the state itself.
@@ -930,7 +1130,7 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
       return true;
     }
 
-    if (state === 'CART' && data.cart.length > 0) {
+    if ((state === 'CART' || state === 'ADDR_WAIT') && data.cart.length > 0) {
       const nudge = `You have ${data.cart.length} item(s) in your basket (${money(cartTotal(data.cart))}). Tap a button above, or reply *menu* to add more.`;
       const wamid = await sendText(ctx.channel, ctx.customerPhone, nudge);
       await ctx.logOutbound(nudge, wamid);
@@ -938,6 +1138,13 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
     }
 
     return false; // ordinary chat — merchant handles it
+  }
+
+  // 3) A location pin: part of the address while we're asking for one,
+  // otherwise just a message for the shop.
+  if (message.type === 'location' && waitingForAddress) {
+    await takePin(ctx, data, message.location);
+    return true;
   }
 
   return false;

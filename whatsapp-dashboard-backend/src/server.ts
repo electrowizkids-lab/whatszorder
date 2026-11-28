@@ -126,6 +126,11 @@ function displayText(message: any): string {
     return '[interactive message]';
   }
   if (message.type === 'button') return `👉 ${message.button?.text || ''}`;
+  if (message.type === 'location') {
+    const l = message.location || {};
+    const place = [l.name, l.address].filter(Boolean).join(', ');
+    return `📍 Location${place ? `: ${place}` : ''} · https://maps.google.com/?q=${l.latitude},${l.longitude}`;
+  }
   return `[${message.type} message]`;
 }
 
@@ -544,7 +549,8 @@ app.get('/api/orders', async (req: AuthedRequest, res: Response) => {
   }
 });
 
-// REAL orders (created by the bot) — with their items
+// REAL orders (created by the bot) — with their items and delivery address
+let addressWarned = false;
 app.get('/api/orders/real', async (req: AuthedRequest, res: Response) => {
   try {
     const [orders]: any = await pool.query(
@@ -564,7 +570,29 @@ app.get('/api/orders/real', async (req: AuthedRequest, res: Response) => {
       : [[]];
     const byOrder: Record<number, any[]> = {};
     for (const it of items) (byOrder[it.order_id] ||= []).push(it);
-    res.json(orders.map((o: any) => ({ ...o, items: byOrder[o.id] || [] })));
+
+    // Delivery addresses come in a query of their own, so the order list
+    // still loads on a database that hasn't had migrate_v9 yet.
+    const where: Record<number, any> = {};
+    if (orders.length) {
+      try {
+        const [addr]: any = await pool.query(
+          'SELECT id, delivery_address, delivery_pin FROM orders WHERE id IN (?)',
+          [orders.map((o: any) => o.id)]
+        );
+        for (const a of addr) where[a.id] = a;
+      } catch (e: any) {
+        // Once is enough: the dashboard asks for this list every 15 seconds.
+        if (!addressWarned) console.error('⚠️ Delivery addresses unavailable (has migrate_v9 run?):', e.message);
+        addressWarned = true;
+      }
+    }
+    res.json(orders.map((o: any) => ({
+      ...o,
+      delivery_address: where[o.id]?.delivery_address || null,
+      delivery_pin: where[o.id]?.delivery_pin || null,
+      items: byOrder[o.id] || [],
+    })));
   } catch (error) {
     console.error('Error fetching real orders:', error);
     res.status(500).json({ error: 'Failed to fetch orders' });
