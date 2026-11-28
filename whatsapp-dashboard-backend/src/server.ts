@@ -16,6 +16,7 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
+import Stripe from 'stripe';
 import pool, { testDbConnection } from './db';
 import { authRouter, requireAuth, AuthedRequest } from './auth';
 import { channelByPhoneNumberId, channelByMerchantId, sendText, Channel, platformNumberDigits } from './wa';
@@ -396,6 +397,37 @@ app.post('/webhook', async (req: Request, res: Response) => {
 });
 
 // ─────────────────────────────────────────────────────────────
+// ORDER HELPERS — telling the customer, switching off a Pay button
+// ─────────────────────────────────────────────────────────────
+// One WhatsApp message to an order's customer, logged in their chat.
+async function notifyCustomer(merchantId: number, customerId: number, phone: string, text: string, what: string) {
+  const channel = await channelByMerchantId(merchantId);
+  if (!channel) return;
+  try {
+    const wamid = await sendText(channel, phone, text);
+    await saveMessage(merchantId, customerId, 'outbound', text, wamid);
+  } catch (e: any) {
+    console.error(`❌ ${what} message failed:`, e.message);
+  }
+}
+
+// Stop an order's Pay button working: the order was cancelled, or it was
+// paid some other way, so a second payment mustn't be possible. Best
+// effort: a session that's already paid or expired is simply left alone.
+async function closeCheckout(merchantId: number, sessionId: string | null) {
+  if (!sessionId || !String(sessionId).startsWith('cs_')) return;
+  try {
+    const acct = await getStripeAccount(merchantId);
+    const secret = acct?.secret_key || process.env.STRIPE_SECRET_KEY;
+    if (!secret) return;
+    await new Stripe(secret).checkout.sessions.expire(sessionId);
+    console.log(`🔒 [merchant ${merchantId}] Pay button switched off for an order`);
+  } catch (e: any) {
+    console.log(`ℹ️ [merchant ${merchantId}] Pay button left as it was: ${e?.message || e}`);
+  }
+}
+
+// ─────────────────────────────────────────────────────────────
 // 4. STRIPE WEBHOOK — flips orders to PAID
 // Each merchant creates a webhook in their own Stripe dashboard
 // pointing here, and pastes the signing secret into Settings.
@@ -431,16 +463,20 @@ app.post('/webhook/stripe', async (req: Request, res: Response) => {
 
     const [rows]: any = await pool.query(
       `SELECT o.id, o.order_no, o.merchant_id, o.customer_id, o.total_amount, o.payment_status,
-              c.whatsapp_id
+              o.status, c.whatsapp_id
        FROM orders o JOIN customers c ON c.id = o.customer_id
        WHERE o.id = ? LIMIT 1`,
       [orderId]
     );
     if (!rows.length) return;
     const order = rows[0];
-    if (order.payment_status === 'paid') return;   // idempotent — Stripe retries
 
-    await pool.query('UPDATE orders SET payment_status = ? WHERE id = ?', ['paid', order.id]);
+    // Only one "paid" ever counts: a Stripe retry, or the shop tapping
+    // Mark as paid at the same moment, finds nothing left to change.
+    const [upd]: any = await pool.query(
+      "UPDATE orders SET payment_status = 'paid' WHERE id = ? AND payment_status <> 'paid'", [order.id]
+    );
+    if (!upd.affectedRows) return;
     await pool.query(
       'INSERT INTO payments (order_id, gateway, gateway_payment_id, amount, status, raw_json) VALUES (?, ?, ?, ?, ?, ?)',
       [order.id, 'stripe', session.payment_intent || session.id, Number(order.total_amount), 'paid', JSON.stringify(event)]
@@ -449,6 +485,16 @@ app.post('/webhook/stripe', async (req: Request, res: Response) => {
     emitToMerchant(order.merchant_id, 'order:paid', {
       id: order.id, order_no: order.order_no, total_amount: order.total_amount,
     });
+
+    // Paid after the shop cancelled it (the Pay button couldn't be switched
+    // off in time): the money is in, so record it, and say a refund is due.
+    if (order.status === 'cancelled') {
+      console.warn(`⚠️ [merchant ${order.merchant_id}] PAYMENT received for CANCELLED order ${order.order_no}: refund it in Stripe`);
+      await notifyCustomer(order.merchant_id, order.customer_id, order.whatsapp_id,
+        `We’ve received your payment for order *${order.order_no}*, but this order had already been cancelled. The shop will refund you.`,
+        'Paid-after-cancel');
+      return;
+    }
 
     const channel = await channelByMerchantId(order.merchant_id);
     if (channel) {
@@ -555,7 +601,7 @@ app.get('/api/orders/real', async (req: AuthedRequest, res: Response) => {
   try {
     const [orders]: any = await pool.query(
       `SELECT o.id, o.order_no, o.total_amount, o.delivery_fee, o.status, o.payment_status,
-              o.created_at, c.name AS customer_name, c.whatsapp_id
+              o.payment_ref, o.created_at, c.name AS customer_name, c.whatsapp_id
        FROM orders o JOIN customers c ON c.id = o.customer_id
        WHERE o.merchant_id = ?
        ORDER BY o.created_at DESC LIMIT 100`,
@@ -587,8 +633,9 @@ app.get('/api/orders/real', async (req: AuthedRequest, res: Response) => {
         addressWarned = true;
       }
     }
-    res.json(orders.map((o: any) => ({
+    res.json(orders.map(({ payment_ref, ...o }: any) => ({
       ...o,
+      pay_online: Boolean(payment_ref), // the customer was sent a Pay button
       delivery_address: where[o.id]?.delivery_address || null,
       delivery_pin: where[o.id]?.delivery_pin || null,
       items: byOrder[o.id] || [],
@@ -601,19 +648,36 @@ app.get('/api/orders/real', async (req: AuthedRequest, res: Response) => {
 
 // REAL order lifecycle: received ➜ processing ➜ fulfilled ➜ closed
 // Marking 'fulfilled' also notifies the customer on WhatsApp.
+// Paid first: an order that was sent a Pay button can't be prepared,
+// fulfilled or closed until it's paid, or the shop marks it paid.
+// (Shops without online payment take money their own way, so their
+// orders aren't held.) An unpaid order can be cancelled instead.
 app.patch('/api/orders/real/:id/status', async (req: AuthedRequest, res: Response) => {
   const { status } = req.body;
   const allowed = ['received', 'processing', 'fulfilled', 'closed', 'cancelled'];
   if (!allowed.includes(status)) return res.status(400).json({ error: 'Invalid status' });
   try {
     const [rows]: any = await pool.query(
-      `SELECT o.id, o.order_no, o.customer_id, c.whatsapp_id
+      `SELECT o.id, o.order_no, o.customer_id, o.status, o.payment_status, o.payment_ref, c.whatsapp_id
        FROM orders o JOIN customers c ON c.id = o.customer_id
        WHERE o.id = ? AND o.merchant_id = ?`,
       [req.params.id, req.merchantId]
     );
     if (!rows.length) return res.status(404).json({ error: 'Not found' });
     const order = rows[0];
+
+    const unpaidOnline = Boolean(order.payment_ref) && order.payment_status !== 'paid';
+    if (unpaidOnline && ['processing', 'fulfilled', 'closed'].includes(status)) {
+      return res.status(409).json({
+        error: `Order ${order.order_no} hasn’t been paid yet. It can be prepared once the customer pays, or after you tap Mark as paid.`,
+      });
+    }
+    if (status === 'cancelled') {
+      if (order.status === 'cancelled') return res.json({ success: true, status });
+      if (!['received', 'processing'].includes(order.status)) {
+        return res.status(409).json({ error: `Order ${order.order_no} is already ${order.status}, so it can’t be cancelled.` });
+      }
+    }
 
     await pool.query('UPDATE orders SET status = ? WHERE id = ?', [status, order.id]);
     emitToMerchant(req.merchantId!, 'order:real_status', { id: order.id, status });
@@ -630,11 +694,66 @@ app.patch('/api/orders/real/:id/status', async (req: AuthedRequest, res: Respons
         }
       }
     }
+    if (status === 'cancelled') {
+      const paid = order.payment_status === 'paid';
+      if (!paid) await closeCheckout(req.merchantId!, order.payment_ref);
+      await notifyCustomer(req.merchantId!, order.customer_id, order.whatsapp_id,
+        `❌ Your order *${order.order_no}* has been cancelled by the shop.` +
+        (paid ? ' As you’ve already paid, the shop will refund you.' : '') +
+        ' Reply *menu* any time to order again.',
+        'Cancellation');
+    }
     console.log(`🔄 [merchant ${req.merchantId}] order ${order.order_no} → ${status}`);
     res.json({ success: true, status });
   } catch (error) {
     console.error('Error updating order status:', error);
     res.status(500).json({ error: 'Failed to update status' });
+  }
+});
+
+// The shop says it's been paid: a bank transfer, cash, or a Stripe payment
+// whose notification never reached us. Unlocks the order, switches off its
+// Pay button so it can't be paid twice, and tells the customer.
+app.post('/api/orders/real/:id/paid', async (req: AuthedRequest, res: Response) => {
+  try {
+    const [rows]: any = await pool.query(
+      `SELECT o.id, o.order_no, o.customer_id, o.status, o.payment_status, o.payment_ref, o.total_amount, c.whatsapp_id
+       FROM orders o JOIN customers c ON c.id = o.customer_id
+       WHERE o.id = ? AND o.merchant_id = ?`,
+      [req.params.id, req.merchantId]
+    );
+    if (!rows.length) return res.status(404).json({ error: 'Not found' });
+    const order = rows[0];
+    if (order.status === 'cancelled') {
+      return res.status(409).json({ error: `Order ${order.order_no} was cancelled, so it can’t be marked as paid.` });
+    }
+
+    const [upd]: any = await pool.query(
+      "UPDATE orders SET payment_status = 'paid' WHERE id = ? AND payment_status <> 'paid'", [order.id]
+    );
+    if (!upd.affectedRows) return res.json({ success: true, already: true });
+
+    try {
+      await pool.query(
+        'INSERT INTO payments (order_id, gateway, gateway_payment_id, amount, status, raw_json) VALUES (?, ?, ?, ?, ?, ?)',
+        [order.id, 'manual', `manual-${order.id}-${Date.now()}`, Number(order.total_amount), 'paid',
+         JSON.stringify({ marked_paid_by: 'shop', at: new Date().toISOString() })]
+      );
+    } catch (e: any) {
+      console.error('⚠️ Payment record not saved (the order is marked paid anyway):', e.message);
+    }
+    await closeCheckout(req.merchantId!, order.payment_ref);
+    emitToMerchant(req.merchantId!, 'order:paid', { id: order.id, order_no: order.order_no, total_amount: order.total_amount });
+    await notifyCustomer(req.merchantId!, order.customer_id, order.whatsapp_id,
+      order.payment_ref
+        ? `✅ Payment received for order *${order.order_no}*. Your order is confirmed — we’ll keep you posted as it’s prepared. Thank you!`
+        : `✅ Payment received for order *${order.order_no}*. Thank you!`,
+      'Paid');
+    console.log(`💰 [merchant ${req.merchantId}] ${order.order_no} marked as PAID by the shop`);
+    res.json({ success: true });
+  } catch (e) {
+    console.error('Error marking order paid:', e);
+    res.status(500).json({ error: 'Failed to mark the order as paid' });
   }
 });
 
