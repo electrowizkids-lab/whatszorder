@@ -739,7 +739,7 @@ function ContactPage() {
             </p>
             <div className="cdetail">
               <div className="d"><h4>Write us</h4><p><a href="mailto:info@yanvio.com" style={{ color: 'var(--green-2)', fontWeight: 600 }}>info@yanvio.com</a></p></div>
-              <div className="d"><h4>We're on the map</h4><p>6 Winstanley Lane<br />Milton Keynes MK5 7BT<br />United Kingdom</p></div>
+              <div className="d"><h4>We're on the map</h4><p>Milton Keynes, United Kingdom</p></div>
               <div className="d"><h4>Business hours</h4><p>Monday – Friday: 9am – 6pm</p></div>
             </div>
           </div>
