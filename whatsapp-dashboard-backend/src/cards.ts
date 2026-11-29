@@ -10,11 +10,14 @@
 // The font ships with the backend in assets/fonts (Inter, SIL OFL).
 // Everything important sits in the middle band, so the card still
 // reads if WhatsApp trims the top and bottom on narrow screens.
+// When the shop has uploaded a logo, it sits in the corner of the card
+// (otherwise a shopping bag does).
 // WhatsApp downloads the pictures from this server: see cardRoute.
 // ─────────────────────────────────────────────────────────────
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import axios from 'axios';
 import type { Request, Response } from 'express';
 
 const SIZE = 800;
@@ -78,7 +81,7 @@ function wrap(text: string, fontSize: number, maxWidth: number, maxLines: number
   return lines;
 }
 
-export type CardInput = { shop: string; name: string; price: string; unit?: string };
+export type CardInput = { shop: string; name: string; price: string; unit?: string; logo?: string };
 
 // How wide each price character is in Inter Bold at 38px, so the white
 // price chip fits its text with even space on both sides.
@@ -87,7 +90,9 @@ const PRICE_ADVANCE: Record<string, number> = {
   '7': 22.8, '8': 24.7, '9': 24.7, '.': 12.7, ',': 12.7, '£': 24.3,
 };
 
-export function productCardSvg({ shop, name, price, unit }: CardInput): string {
+// `logoPng` is the shop's logo as PNG bytes (see logoPng below), or null
+// for the shopping bag.
+export function productCardSvg({ shop, name, price, unit }: CardInput, logoPng: Buffer | null = null): string {
   const title = clean(name) || 'Product';
   const [c1, c2] = PALETTES[hash(title) % PALETTES.length];
 
@@ -123,9 +128,11 @@ export function productCardSvg({ shop, name, price, unit }: CardInput): string {
   <rect x="80" y="${Math.round(priceY - 50)}" width="${chipW}" height="68" rx="34" fill="#FFFFFF"/>
   <text x="${80 + 32}" y="${Math.round(priceY - 4)}" font-family="Inter" font-weight="700" font-size="38" fill="${c1}">${esc(chipText)}</text>
   ${unitLine ? `<text x="${80 + chipW + 22}" y="${Math.round(priceY - 4)}" font-family="Inter" font-weight="500" font-size="32" fill="#FFFFFF" fill-opacity="0.85">${esc(unitLine)}</text>` : ''}
-  <g transform="translate(604 604)" fill="none" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
+  ${logoPng ? `<rect x="572" y="572" width="168" height="168" rx="30" fill="#FFFFFF"/>
+  <image x="586" y="586" width="140" height="140" preserveAspectRatio="xMidYMid meet" href="data:image/png;base64,${logoPng.toString('base64')}"/>`
+  : `<g transform="translate(604 604)" fill="none" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
     <path d="M18 52h104l-12 72H30z"/><path d="M44 52c0-24 12-38 26-38s26 14 26 38"/>
-  </g>
+  </g>`}
 </svg>`;
 }
 
@@ -153,10 +160,10 @@ function drawingProblem(): string | null {
 }
 
 // PNG bytes for a product without a photo.
-export function renderProductCard(input: CardInput): Buffer {
+export function renderProductCard(input: CardInput, logoPng: Buffer | null = null): Buffer {
   const problem = drawingProblem();
   if (problem) throw new Error(problem);
-  const r = new resvg!.Resvg(productCardSvg(input), {
+  const r = new resvg!.Resvg(productCardSvg(input, logoPng), {
     fitTo: { mode: 'width', value: SIZE },
     font: { fontFiles: FONT_FILES, loadSystemFonts: false, defaultFontFamily: 'Inter' },
   });
@@ -194,7 +201,7 @@ export function drawnCardsProblem(): string | null {
 export function productCardUrl(input: CardInput): string {
   const problem = drawnCardsProblem();
   if (problem) throw new Error(problem);
-  const card = JSON.stringify({ s: input.shop, n: input.name, p: input.price, u: input.unit || '' });
+  const card = JSON.stringify({ s: input.shop, n: input.name, p: input.price, u: input.unit || '', ...(input.logo ? { l: input.logo } : {}) });
   const data = Buffer.from(card, 'utf8').toString('base64url');
   return `${publicBase()}/card/${sign(data)}/${data}.png`;
 }
@@ -207,8 +214,50 @@ function sameSignature(a: string, b: string) {
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
+// ── The shop's logo, for the corner of the card ──
+// Logos are uploaded to Cloudinary from the dashboard. Cloudinary hands
+// us a small PNG on a white square, whatever was uploaded; any other
+// address is ignored (this server only fetches from Cloudinary). Kept
+// in memory by address (a new upload means a new address), and fetched
+// once for all the cards of a menu. A logo that couldn't be fetched is
+// tried again a couple of minutes later.
+type KeptLogo = { png: Promise<Buffer | null>; failedAt?: number };
+const logos = new Map<string, KeptLogo>();
+const LOGOS_KEEP = 40;
+const LOGO_RETRY_MS = 2 * 60 * 1000;
+export function cloudinaryLogo(url: string, size = 240): string | null {
+  const m = String(url || '').match(/^(https:\/\/res\.cloudinary\.com\/[A-Za-z0-9_-]+\/image\/upload\/)([^?#\s]+)$/);
+  if (!m) return null;
+  const rest = m[2].replace(/\.(jpe?g|png|webp|heic|heif|avif|gif|bmp|tiff?|svg)$/i, '.png');
+  return `${m[1]}c_pad,b_white,w_${size},h_${size},f_png/${rest}`;
+}
+async function fetchLogo(url: string): Promise<Buffer | null> {
+  const src = cloudinaryLogo(url);
+  if (!src) return null;
+  try {
+    const r = await axios.get(src, { responseType: 'arraybuffer', timeout: 8000, maxContentLength: 3 * 1024 * 1024 });
+    const b = Buffer.from(r.data);
+    if (b.length > 8 && b.readUInt32BE(0) === 0x89504e47) return b; // a PNG, as asked for
+    console.error('⚠️ Shop logo for a card was not a PNG; drawing the bag instead');
+  } catch (e: any) {
+    console.error('⚠️ Shop logo for a card could not be fetched; drawing the bag instead:', e.message);
+  }
+  return null;
+}
+// The logo as PNG bytes, or null when it can't be had.
+export function logoPng(url: string): Promise<Buffer | null> {
+  const kept = logos.get(url);
+  if (kept && !(kept.failedAt && Date.now() - kept.failedAt > LOGO_RETRY_MS)) return kept.png;
+  const entry: KeptLogo = { png: fetchLogo(url) };
+  entry.png.then((b) => { if (!b) entry.failedAt = Date.now(); });
+  logos.delete(url);
+  logos.set(url, entry);
+  if (logos.size > LOGOS_KEEP) logos.delete(logos.keys().next().value as string);
+  return entry.png;
+}
+
 // GET /card/<signature>/<card text>.png, mounted in server.ts.
-export function cardRoute(req: Request, res: Response) {
+export async function cardRoute(req: Request, res: Response) {
   const sig = String(req.params.sig || '');
   const file = String(req.params.file || '');
   const data = file.endsWith('.png') ? file.slice(0, -4) : '';
@@ -217,18 +266,25 @@ export function cardRoute(req: Request, res: Response) {
     return;
   }
   let png = drawn.get(data);
+  let keep = true;
   if (!png) {
     try {
       const j = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
-      png = renderProductCard({ shop: String(j.s || ''), name: String(j.n || ''), price: String(j.p || ''), unit: j.u ? String(j.u) : undefined });
+      const logo = j.l ? await logoPng(String(j.l)) : null;
+      // Without the logo it asks for, the card gets the bag this time,
+      // but isn't kept (here or by WhatsApp), so the logo is tried again.
+      if (j.l && !logo) keep = false;
+      png = renderProductCard({ shop: String(j.s || ''), name: String(j.n || ''), price: String(j.p || ''), unit: j.u ? String(j.u) : undefined }, logo);
     } catch (e: any) {
       console.error('❌ Drawing a product card failed:', e.message);
       res.status(500).end();
       return;
     }
-    drawn.set(data, png);
-    if (drawn.size > DRAWN_KEEP) drawn.delete(drawn.keys().next().value as string);
+    if (keep) {
+      drawn.set(data, png);
+      if (drawn.size > DRAWN_KEEP) drawn.delete(drawn.keys().next().value as string);
+    }
   }
-  res.set({ 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=31536000, immutable' });
+  res.set({ 'Content-Type': 'image/png', 'Cache-Control': keep ? 'public, max-age=31536000, immutable' : 'no-store' });
   res.send(png);
 }

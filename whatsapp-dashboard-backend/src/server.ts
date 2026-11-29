@@ -558,11 +558,64 @@ app.get('/api/me', async (req: AuthedRequest, res: Response) => {
     res.json({
       merchant: m[0] || null,
       channel: channel ? { display_number: channel.display_number, status: 'active' } : null,
+      ...(await shopProfile(req.merchantId!)),
     });
   } catch (e) {
     console.error('Error fetching profile:', e);
     res.status(500).json({ error: 'Failed to fetch profile' });
   }
+});
+
+// ─────────────────────────────────────────────────────────────
+// SHOP PROFILE: the logo, and whether the shop has finished setting up
+// (migrate_v12). A new shop lands on the setup page after logging in
+// until it presses "Save and finish". On a database without these
+// columns every shop counts as set up, and there's no logo.
+// ─────────────────────────────────────────────────────────────
+async function shopProfile(merchantId: number) {
+  try {
+    const [r]: any = await pool.query('SELECT logo_url, setup_completed_at FROM merchants WHERE id = ?', [merchantId]);
+    return { logo_url: r[0]?.logo_url || null, setup_completed: Boolean(r[0]?.setup_completed_at), profile_available: true };
+  } catch {
+    return { logo_url: null, setup_completed: true, profile_available: false };
+  }
+}
+
+// Logos are uploaded to Cloudinary by the dashboard, like product photos;
+// only such an address is accepted (the server fetches it to draw cards).
+const LOGO_URL = /^https:\/\/res\.cloudinary\.com\/[A-Za-z0-9_-]+\/image\/upload\/[^?#\s]+$/;
+
+app.get('/api/shop-profile', async (req: AuthedRequest, res: Response) => {
+  const [m]: any = await pool.query('SELECT business_name FROM merchants WHERE id = ?', [req.merchantId]);
+  res.json({ business_name: m[0]?.business_name || null, ...(await shopProfile(req.merchantId!)) });
+});
+
+app.put('/api/shop-profile', async (req: AuthedRequest, res: Response) => {
+  if (!req.body || !('logo_url' in req.body)) return res.status(400).json({ error: 'Nothing to update' });
+  const raw = req.body.logo_url;
+  const logo = raw === null || raw === '' ? null : String(raw).trim();
+  if (logo !== null && (logo.length > 500 || !LOGO_URL.test(logo))) {
+    return res.status(400).json({ error: 'Upload the logo from the dashboard.' });
+  }
+  try {
+    await pool.query('UPDATE merchants SET logo_url = ? WHERE id = ?', [logo, req.merchantId]);
+  } catch (e: any) {
+    console.error('⚠️ Logo not saved (has migrate_v12 run?):', e.message);
+    return res.status(409).json({ error: 'Logos aren’t switched on yet (the database needs migrate_v12).' });
+  }
+  console.log(`🖼️ [merchant ${req.merchantId}] logo ${logo ? 'saved' : 'removed'}`);
+  res.json({ success: true, logo_url: logo });
+});
+
+app.post('/api/setup/complete', async (req: AuthedRequest, res: Response) => {
+  try {
+    await pool.query('UPDATE merchants SET setup_completed_at = COALESCE(setup_completed_at, NOW()) WHERE id = ?', [req.merchantId]);
+  } catch (e: any) {
+    console.error('⚠️ Setup not marked complete (has migrate_v12 run?):', e.message);
+    return res.status(409).json({ error: 'The database needs migrate_v12.' });
+  }
+  console.log(`🎉 [merchant ${req.merchantId}] finished setting up the shop`);
+  res.json({ success: true, setup_completed: true });
 });
 
 app.get('/api/customers', async (req: AuthedRequest, res: Response) => {

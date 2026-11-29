@@ -10,7 +10,7 @@
 // ─────────────────────────────────────────────────────────────
 import pool from './db';
 import crypto from 'crypto';
-import { Channel, sendText, sendList, sendButtons, ListSection, sendCarousel, sendCtaUrl, MediaRef } from './wa';
+import { Channel, sendText, sendList, sendButtons, ListSection, sendCarousel, sendCtaUrl, sendImage, MediaRef } from './wa';
 import { createCheckoutForMerchant } from './stripe';
 import { productCardUrl } from './cards';
 
@@ -295,6 +295,22 @@ async function shopName(merchantId: number): Promise<string> {
   return (rows[0]?.business_name || 'Our shop').slice(0, 40);
 }
 
+// The shop's name and logo. The logo comes from a query of its own, so
+// the menu keeps working on a database without migrate_v12 (then
+// there's simply no logo).
+let logoWarned = false;
+async function shopInfo(merchantId: number): Promise<{ name: string; logo: string | null }> {
+  const name = await shopName(merchantId);
+  try {
+    const [rows]: any = await pool.query('SELECT logo_url FROM merchants WHERE id = ?', [merchantId]);
+    return { name, logo: rows[0]?.logo_url || null };
+  } catch (e: any) {
+    if (!logoWarned) console.error('⚠️ Shop logos unavailable (has migrate_v12 run?):', e.message);
+    logoWarned = true;
+    return { name, logo: null };
+  }
+}
+
 // "£12.00 · pack of 50", or just the price when there's no unit.
 function priceLine(price: number, unit: string | null | undefined) {
   const u = String(unit || '').trim();
@@ -312,11 +328,22 @@ function cardPhoto(url: string): string {
   return `${m[1]}c_pad,b_white,ar_1:1,w_800,f_jpg,q_auto/${rest}`;
 }
 
-// The picture for a product: its photo, or a card drawn by cards.ts.
+// The shop's logo as the banner at the top of the menu: the whole logo,
+// never cropped, on a wide white strip, as a JPEG WhatsApp accepts.
+// null when the logo isn't a Cloudinary upload (then there's no banner).
+function bannerPhoto(url: string): string | null {
+  const m = url.match(/^(https:\/\/res\.cloudinary\.com\/[^/]+\/image\/upload\/)(.+)$/);
+  if (!m) return null;
+  const rest = m[2].replace(/\.(jpe?g|png|webp|heic|heif|avif|gif|bmp|tiff?|svg)$/i, '.jpg');
+  return `${m[1]}c_fit,w_1000,h_380/c_pad,b_white,w_1200,h_480,f_jpg,q_auto/${rest}`;
+}
+
+// The picture for a product: its photo, or a card drawn by cards.ts
+// (with the shop's logo in the corner, when it has one).
 // Throws when neither is possible, which sends the caller to its plan B.
-function cardImage(item: Sellable, shop: string): MediaRef {
+function cardImage(item: Sellable, shop: string, logo: string | null = null): MediaRef {
   if (item.photo) return { link: cardPhoto(item.photo) };
-  return { link: productCardUrl({ shop, name: item.name, price: money(item.price), unit: item.unit }) };
+  return { link: productCardUrl({ shop, name: item.name, price: money(item.price), unit: item.unit, ...(logo ? { logo } : {}) }) };
 }
 
 // ── When WhatsApp can't deliver a rich message ──────────────
@@ -383,7 +410,8 @@ async function askQuantity(ctx: BotContext, data: BotState, item: Sellable, with
   let sent = false;
   if (withPhoto) {
     try {
-      const header = cardImage(item, item.photo ? '' : await shopName(ctx.merchantId));
+      const shop = item.photo ? null : await shopInfo(ctx.merchantId);
+      const header = cardImage(item, shop?.name || '', shop?.logo || null);
       wamid = await sendButtons(ctx.channel, ctx.customerPhone, body, buttons, { header });
       sent = true;
       keepFallback(wamid, `[merchant ${ctx.merchantId}] The photo for ${item.name}`, async () => {
@@ -397,8 +425,28 @@ async function askQuantity(ctx: BotContext, data: BotState, item: Sellable, with
   await ctx.logOutbound(label, wamid);
 }
 
-async function sendMenu(ctx: BotContext, data: BotState, page = 1) {
+// The shop's logo at the top of the menu, with its name underneath, in
+// place of the 🛍️. Only when a customer asks for the menu (not on every
+// page or "Add more"), and only for a shop that has uploaded a logo.
+// true when it went out.
+async function sendBanner(ctx: BotContext, shop: { name: string; logo: string | null }): Promise<boolean> {
+  const link = shop.logo ? bannerPhoto(shop.logo) : null;
+  if (!link) return false;
+  try {
+    const wamid = await sendImage(ctx.channel, ctx.customerPhone, { link, caption: `*${shop.name}*` });
+    await ctx.logOutbound(`[Logo] ${shop.name}`, wamid);
+    // A moment for WhatsApp to fetch it, so it lands above the menu.
+    await new Promise(r => setTimeout(r, 900));
+    return true;
+  } catch (e: any) {
+    console.error('❌ Logo banner failed, sending the menu without it:', e.message);
+    return false;
+  }
+}
+
+async function sendMenu(ctx: BotContext, data: BotState, page = 1, banner = false) {
   if (process.env.MENU_CARDS === 'off') {
+    if (banner) await sendBanner(ctx, await shopInfo(ctx.merchantId));
     await sendCatalog(ctx);
     return;
   }
@@ -409,7 +457,9 @@ async function sendMenu(ctx: BotContext, data: BotState, page = 1) {
     await ctx.logOutbound(msg, wamid);
     return;
   }
-  const shop = await shopName(ctx.merchantId);
+  const info = await shopInfo(ctx.merchantId);
+  const shop = info.name;
+  const withLogo = banner ? await sendBanner(ctx, info) : false;
   const note = rulesNote(await getOrderRules(ctx.merchantId));
 
   // A one-product shop needs no swiping: show it straight away.
@@ -427,7 +477,7 @@ async function sendMenu(ctx: BotContext, data: BotState, page = 1) {
 
   try {
     const cards = slice.map(it => ({
-      image: cardImage(it, shop),
+      image: cardImage(it, shop, info.logo),
       text: `*${clip(it.name, 100)}*\n${priceLine(it.price, it.unit)}`,
       buttons: [
         { id: `add:${it.id}`, title: '🛒 Add' },
@@ -435,7 +485,9 @@ async function sendMenu(ctx: BotContext, data: BotState, page = 1) {
       ],
     }));
     const body = [
-      `🛍️ *${shop}*`,
+      // The logo banner above already says who this is. A shop with a logo
+      // never gets the 🛍️: later pages and "Add more" just give the name.
+      withLogo ? '' : info.logo ? `*${shop}*` : `🛍️ *${shop}*`,
       pages > 1 ? `Swipe 👉 to browse (page ${p} of ${pages}), then tap *🛒 Add*.` : 'Swipe 👉 to browse, then tap *🛒 Add*.',
       note,
     ].filter(Boolean).join('\n');
@@ -1295,7 +1347,7 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
       data.pending = null;
       data.queue = [];
       await setState(ctx.customerId, data.cart.length > 0 ? 'CART' : 'IDLE', data);
-      await sendMenu(ctx, data);
+      await sendMenu(ctx, data, 1, true);
       return true;
     }
 
