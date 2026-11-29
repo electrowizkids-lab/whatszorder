@@ -16,11 +16,11 @@ import {
   Search, Send, Clock, Loader, CheckCircle2, X, Phone, LogOut,
   Plus, Trash2, ArrowUp, ArrowDown, CreditCard, Store, Receipt,
   MessagesSquare, Tags, SlidersHorizontal, Sun, Moon, Command,
-  TrendingUp, Inbox, ChevronRight, Circle, ImagePlus,
+  TrendingUp, Inbox, ChevronRight, Circle, ImagePlus, MapPin,
 } from 'lucide-react';
 import { io } from 'socket.io-client';
 import Landing from './Landing';
-import OrderRules from './OrderRules';
+import ShopSetup from './ShopSetup';
 
 const API = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 
@@ -198,6 +198,7 @@ body{background:var(--paper)}
 .pprice{font-size:15px;font-weight:700;margin-top:3px}
 .pmeta{font-size:12.5px;color:var(--faint)}
 .pacts{display:flex;align-items:center;gap:7px;margin-left:auto;flex-shrink:0}
+@media (max-width:760px){ .prow{flex-wrap:wrap;row-gap:10px} }
 .vrow{display:flex;align-items:center;gap:12px;padding:10px 16px 10px 34px;border-top:1px solid var(--line-soft);
   position:relative}
 .vrow::before{content:'';position:absolute;left:20px;top:0;bottom:0;width:2px;background:var(--line)}
@@ -299,8 +300,13 @@ const LIFE = {
   fulfilled:  { label: 'Fulfilled', c: 'var(--moss)',  bg: 'var(--moss-soft)' },
   closed:     { label: 'Closed',    c: 'var(--faint)', bg: 'var(--line-soft)' },
   cancelled:  { label: 'Cancelled', c: 'var(--ember)', bg: 'var(--ember-soft)' },
+  awaiting:   { label: 'Awaiting payment', c: 'var(--indigo)', bg: 'var(--indigo-soft)' },
 };
 const NEXT_LIFE = { received: 'processing', processing: 'fulfilled', fulfilled: 'closed' };
+// An order that was sent a Pay button waits for the money: it can't be
+// prepared until it's paid, or the shop marks it paid (the server says the same).
+const awaitingPay = (o) => Boolean(o.pay_online) && o.payment_status !== 'paid' && !['closed', 'cancelled'].includes(o.status);
+const stage = (o) => (awaitingPay(o) ? 'awaiting' : o.status);
 const ACTION = {
   received:   { label: 'Start preparing' },
   processing: { label: 'Mark fulfilled', note: 'Customer is texted automatically' },
@@ -358,6 +364,8 @@ export default function App() {
 
   const onLogin = (tok, m) => {
     store.set('wz_token', tok); store.set('wz_merchant', JSON.stringify(m));
+    // leave #login / #connected / #signup behind, so logging out lands on the home page
+    try { if (window.location.hash) window.history.replaceState(null, '', window.location.pathname + window.location.search); } catch {}
     setToken(tok); setMerchant(m);
   };
   const onLogout = useCallback(() => {
@@ -378,8 +386,13 @@ export default function App() {
 /* ═══════════════════════════════════════════════════════════
    DOCKET — the signature element
    ═══════════════════════════════════════════════════════════ */
-function Docket({ o, onAdvance, demo }) {
-  const s = LIFE[o.status] || LIFE.received;
+// The order's VAT, one row per rate that has some (older orders have one).
+const vatRows = (o) => (Array.isArray(o.vat_lines) ? o.vat_lines
+  : Number(o.vat_amount) > 0 ? [{ rate: Number(o.vat_rate), vat: Number(o.vat_amount) }] : [])
+  .filter(l => Number(l.vat) > 0);
+
+function Docket({ o, onAdvance, onPaid, onCancel, demo }) {
+  const s = LIFE[stage(o)] || LIFE.received;
   const a = ACTION[o.status];
   const paid = o.payment_status === 'paid';
   return (
@@ -397,6 +410,16 @@ function Docket({ o, onAdvance, demo }) {
       </div>
       <div style={{ padding: '0 18px 10px', fontSize: 13, color: 'var(--muted)' }}>
         {o.customer_name} · <span className="mono">+{o.whatsapp_id}</span>
+        {o.delivery_address && (
+          <div style={{ display: 'flex', gap: 6, alignItems: 'flex-start', marginTop: 7, color: 'var(--ink)', lineHeight: 1.45, overflowWrap: 'anywhere' }}>
+            <MapPin size={14} style={{ flexShrink: 0, marginTop: 2, color: 'var(--muted)' }} />
+            <span>
+              {o.delivery_address}{' '}
+              <a href={'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(o.delivery_pin || o.delivery_address)}
+                target="_blank" rel="noreferrer" style={{ color: 'var(--indigo)', fontWeight: 600, whiteSpace: 'nowrap' }}>Map</a>
+            </span>
+          </div>
+        )}
       </div>
       <div className="tear" />
       <div className="lines">
@@ -409,14 +432,43 @@ function Docket({ o, onAdvance, demo }) {
         {Number(o.delivery_fee) > 0 && (
           <div className="row"><span>Delivery</span><span className="mono">{gbp(o.delivery_fee)}</span></div>
         )}
+        {!o.vat_included && vatRows(o).map(l => (
+          <div className="row" key={'vat' + l.rate}><span>VAT ({l.rate}%)</span><span className="mono">{gbp(l.vat)}</span></div>
+        ))}
       </div>
       <div className="total"><span>Total</span><span className="mono">{gbp(o.total_amount)}</span></div>
+      {o.vat_included && vatRows(o).length > 0 && (
+        <div className="lines" style={{ paddingTop: 4 }}>
+          {vatRows(o).map(l => (
+            <div className="row" style={{ fontSize: 12 }} key={'vat' + l.rate}><span>Includes VAT ({l.rate}%)</span><span className="mono">{gbp(l.vat)}</span></div>
+          ))}
+        </div>
+      )}
       <div className="dfoot">
         <span className="tag" style={{ background: s.bg, color: s.c, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
           <Circle size={7} fill="currentColor" strokeWidth={0} />{s.label}
         </span>
-        {!demo && a && <button className="act" onClick={() => onAdvance(o.id, o.status)}>{a.label}</button>}
-        {!demo && a?.note && <span style={{ fontSize: 11.5, color: 'var(--faint)' }}>{a.note}</span>}
+        {!demo && awaitingPay(o) && (
+          <>
+            <button className="chip" onClick={() => onPaid(o)}>Mark as paid</button>
+            <button className="chip" onClick={() => onCancel(o)}>Cancel order</button>
+            <span style={{ fontSize: 11.5, color: 'var(--faint)' }}>Preparing unlocks when the customer pays</span>
+          </>
+        )}
+        {!demo && !awaitingPay(o) && a && <button className="act" onClick={() => onAdvance(o.id, o.status)}>{a.label}</button>}
+        {!demo && !awaitingPay(o) && a?.note && <span style={{ fontSize: 11.5, color: 'var(--faint)' }}>{a.note}</span>}
+        {!demo && !o.pay_online && !paid && ['received', 'processing', 'fulfilled'].includes(o.status) && (
+          <button className="chip" onClick={() => onPaid(o)}>Mark as paid</button>
+        )}
+        {!demo && !o.pay_online && !paid && o.status === 'received' && (
+          <button className="chip" onClick={() => onCancel(o)}>Cancel order</button>
+        )}
+        {!demo && paid && o.receipt_url && (
+          <a className="chip" href={o.receipt_url} target="_blank" rel="noreferrer"
+            style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 5, textDecoration: 'none' }}>
+            <Receipt size={13} />Receipt
+          </a>
+        )}
       </div>
     </div>
   );
@@ -428,7 +480,7 @@ function Docket({ o, onAdvance, demo }) {
    Identity details use YANVIO LTD's real UK registration.
    ═══════════════════════════════════════════════════════════ */
 // ── Brand mark ──────────────────────────────────────────────
-// Put a SQUARE, TRANSPARENT png at: public/yanvio-mark.png
+// The SQUARE, TRANSPARENT icon is at: public/yanvio-icon.png
 // (just the circular icon — no wordmark; the word is live text
 // so it stays crisp at every size). Falls back to a lettered
 // tile if the file is missing, so nothing ever looks broken.
@@ -442,7 +494,7 @@ function Mark({ size = 34, radius = 10 }) {
     );
   }
   return (
-    <img src="/yanvio-mark.png" alt="" width={size} height={size} onError={() => setFailed(true)}
+    <img src="/yanvio-icon.png" alt="" width={size} height={size} onError={() => setFailed(true)}
       style={{ display: 'block', objectFit: 'contain', flexShrink: 0 }} />
   );
 }
@@ -1536,22 +1588,25 @@ function Palette({ open, close, actions }) {
    Nothing in that tells them products come first, then Stripe,
    then a test order. This does, and then removes itself for good.
    ═══════════════════════════════════════════════════════════ */
-function SetupGuide({ products, pay, orders, channel, go, onDismiss }) {
-  const steps = [
+function SetupGuide({ products, pay, orders, channel, me, go, onDismiss }) {
+  const shopDone = me?.setup_completed !== false && Boolean(pay?.connected);
+  const items = [
     {
-      done: products.length > 0,
-      title: 'Add what you sell',
-      body: 'This becomes the list your customers tap through inside WhatsApp. Three or four items is enough to start.',
-      cta: 'Open Products', act: () => go('products'),
-    },
-    {
-      done: Boolean(pay?.connected),
-      title: 'Connect your Stripe account',
-      body: 'Payments go straight from your customer to your own bank. Yanvio never holds your money.',
+      done: shopDone, icon: Store,
+      title: 'Set up your shop',
+      body: me?.setup_completed !== false && !pay?.connected
+        ? 'Connect Stripe so customers can pay by card inside WhatsApp.'
+        : 'Your logo, address, how you get paid, delivery and VAT. One page.',
       cta: 'Open Settings', act: () => go('settings'),
     },
     {
-      done: orders.length > 0,
+      done: products.length > 0, icon: Tags,
+      title: 'Add what you sell',
+      body: 'This becomes the menu your customers swipe through in WhatsApp. Three or four items is enough to start.',
+      cta: 'Open Products', act: () => go('products'),
+    },
+    {
+      done: orders.length > 0, icon: MessagesSquare,
       title: 'Send yourself a test order',
       body: channel?.display_number
         ? <>Message <b className="mono">{channel.display_number}</b> from your own phone and type <b>menu</b>. Walk it through as a customer would.</>
@@ -1559,59 +1614,37 @@ function SetupGuide({ products, pay, orders, channel, go, onDismiss }) {
       cta: null, act: null,
     },
   ];
-  const done = steps.filter(s => s.done).length;
+  const done = items.filter(s => s.done).length;
 
   return (
     <div className="card lift" style={{ padding: '20px 22px', marginBottom: 18 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 4 }}>
-        <div className="dsp" style={{ fontSize: 16.5 }}>Get set up</div>
-        <span className="chip" style={{ cursor: 'default' }}>
-          <span className="mono">{done} of {steps.length}</span>
-        </span>
-        <button
-          onClick={onDismiss}
-          style={{ marginLeft: 'auto', background: 'none', border: 'none', cursor: 'pointer',
-                   color: 'var(--faint)', fontSize: 13, padding: '4px 6px' }}
-          title="Hide this"
-        >Hide</button>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div className="dsp" style={{ fontSize: 16.5 }}>Finish setting up</div>
+        <button onClick={onDismiss} title="Hide this"
+          style={{ marginLeft: 'auto', background: 'none', border: 'none', cursor: 'pointer', color: 'var(--faint)', fontSize: 13, padding: '4px 6px' }}>Hide</button>
       </div>
-      <div style={{ fontSize: 13.5, color: 'var(--muted)', marginBottom: 6 }}>
-        Three things stand between you and your first order.
+      <div aria-hidden="true" style={{ height: 6, borderRadius: 99, background: 'var(--line-soft)', overflow: 'hidden', margin: '12px 0 6px' }}>
+        <div style={{ width: `${(done / items.length) * 100}%`, height: '100%', borderRadius: 99, background: 'var(--moss)' }} />
       </div>
+      <div style={{ fontSize: 12.5, color: 'var(--faint)', marginBottom: 6 }}>{done} of {items.length} done</div>
 
-      {steps.map((s, i) => (
-        <div key={i} style={{ display: 'flex', gap: 14, alignItems: 'flex-start',
-                              padding: '15px 0', borderTop: '1px solid var(--line)' }}>
-          <div style={{
-            width: 24, height: 24, borderRadius: '50%', flexShrink: 0, marginTop: 1,
-            display: 'grid', placeItems: 'center', fontSize: 12, fontWeight: 700,
-            background: s.done ? 'var(--moss)' : 'var(--line-soft)',
-            color: s.done ? '#fff' : 'var(--muted)',
-          }}>{s.done ? '✓' : i + 1}</div>
-
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{
-              fontWeight: 650, fontSize: 14.5, marginBottom: 3,
-              color: s.done ? 'var(--faint)' : 'var(--ink)',
-              textDecoration: s.done ? 'line-through' : 'none',
-            }}>{s.title}</div>
-            {!s.done && (
-              <div style={{ fontSize: 13.5, lineHeight: 1.6, color: 'var(--muted)' }}>{s.body}</div>
-            )}
+      {items.map(s => (
+        <div key={s.title} style={{ display: 'flex', gap: 14, alignItems: 'center', padding: '14px 0', borderTop: '1px solid var(--line)' }}>
+          <div style={{ width: 36, height: 36, borderRadius: 10, flexShrink: 0, display: 'grid', placeItems: 'center',
+            background: s.done ? 'var(--moss-soft)' : 'var(--line-soft)', color: s.done ? 'var(--moss)' : 'var(--muted)' }}>
+            {s.done ? <CheckCircle2 size={18} /> : <s.icon size={17} />}
           </div>
-
-          {!s.done && s.cta && (
-            <button className="chip" onClick={s.act} style={{ flexShrink: 0 }}>{s.cta}</button>
-          )}
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontWeight: 650, fontSize: 14.5, color: s.done ? 'var(--faint)' : 'var(--ink)' }}>{s.title}</div>
+            {!s.done && <div style={{ fontSize: 13.5, lineHeight: 1.6, color: 'var(--muted)', marginTop: 2 }}>{s.body}</div>}
+          </div>
+          {!s.done && s.cta && <button className="chip" onClick={s.act} style={{ flexShrink: 0 }}>{s.cta}</button>}
         </div>
       ))}
     </div>
   );
 }
 
-/* ═══════════════════════════════════════════════════════════
-   DASHBOARD
-   ═══════════════════════════════════════════════════════════ */
 function Dashboard({ token, merchant, onLogout }) {
   const [dark, setDark] = useTheme();
   const [view, setView] = useState('orders');
@@ -1638,6 +1671,7 @@ function Dashboard({ token, merchant, onLogout }) {
   const [pForm, setPForm] = useState({ name: '', unit: '', price: '' });
   const [vFor, setVFor] = useState(null);
   const [vForm, setVForm] = useState({ name: '', unit: '', price: '' });
+  const [shopVat, setShopVat] = useState(null); // the shop's VAT, for each product's VAT choice
   const [imgFor, setImgFor] = useState(null);
   const [imgBusy, setImgBusy] = useState(null);
   const fileRef = useRef(null);
@@ -1671,12 +1705,21 @@ function Dashboard({ token, merchant, onLogout }) {
   const loadProducts = useCallback(async () => {
     try { const r = await authFetch(`${API}/api/products`); if (r.ok) setProducts(await r.json()); } catch {}
   }, [authFetch]);
+  const loadShopVat = useCallback(async () => {
+    try { const r = await authFetch(`${API}/api/order-rules`); if (r.ok) setShopVat(await r.json()); } catch {}
+  }, [authFetch]);
+  useEffect(() => { if (view === 'products') { loadShopVat(); loadProducts(); } }, [view, loadShopVat, loadProducts]);
   const loadPay = useCallback(async () => {
     try { const r = await authFetch(`${API}/api/payment-account`); if (r.ok) setPay(await r.json()); } catch {}
   }, [authFetch]);
   const loadMe = useCallback(async () => {
     try { const r = await authFetch(`${API}/api/me`); if (r.ok) setMe(await r.json()); } catch {}
   }, [authFetch]);
+  // A shop that hasn't finished setting up starts on Settings, which is its setup page.
+  const setupRouted = useRef(false);
+  useEffect(() => {
+    if (me && me.setup_completed === false && !setupRouted.current) { setupRouted.current = true; setView('settings'); }
+  }, [me]);
 
   useEffect(() => {
     loadConvos(); loadOrders(); loadProducts(); loadPay(); loadMe();
@@ -1732,15 +1775,33 @@ function Dashboard({ token, merchant, onLogout }) {
   }, []);
 
   /* actions */
+  // Order changes. If the server refuses one (say, an unpaid order), the
+  // card goes back to how it was and its reason is shown.
+  const orderChange = async (id, url, init, patch, undo) => {
+    setOrders(p => p.map(o => o.id === id ? { ...o, ...patch } : o));
+    try {
+      const r = await authFetch(url, init);
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'That didn’t go through. Please try again.');
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      setOrders(p => p.map(o => o.id === id ? { ...o, ...undo } : o));
+      window.alert(e instanceof TypeError ? 'Couldn’t reach Yanvio. Check your connection and try again.' : e.message);
+    }
+  };
+  const setStatus = (id, status, cur) => orderChange(id, `${API}/api/orders/real/${id}/status`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status }),
+  }, { status }, { status: cur });
   const advance = async (id, cur) => {
     const next = NEXT_LIFE[cur]; if (!next) return;
-    setOrders(p => p.map(o => o.id === id ? { ...o, status: next } : o));
-    try {
-      const r = await authFetch(`${API}/api/orders/real/${id}/status`, {
-        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: next }),
-      });
-      if (!r.ok) throw new Error();
-    } catch (e) { if (e.message !== 'unauthorized') setOrders(p => p.map(o => o.id === id ? { ...o, status: cur } : o)); }
+    await setStatus(id, next, cur);
+  };
+  const markPaid = async (o) => {
+    if (!window.confirm(`Mark order ${o.order_no} as paid?\n\nOnly do this once the money has reached you, for example by bank transfer, in cash, or a payment you can see in Stripe. The customer will be told their payment was received.`)) return;
+    await orderChange(o.id, `${API}/api/orders/real/${o.id}/paid`, { method: 'POST' }, { payment_status: 'paid' }, { payment_status: o.payment_status });
+  };
+  const cancelOrder = async (o) => {
+    if (!window.confirm(`Cancel order ${o.order_no}?\n\nThe customer will be told on WhatsApp${o.pay_online ? ', and their Pay button will stop working' : ''}.`)) return;
+    await setStatus(o.id, 'cancelled', o.status);
   };
 
   const triage = async (id, cur, e) => {
@@ -1844,16 +1905,16 @@ function Dashboard({ token, merchant, onLogout }) {
   const paidToday = orders.filter(o => o.payment_status === 'paid' && today(o.created_at))
     .reduce((s, o) => s + Number(o.total_amount || 0), 0);
   const nToday = orders.filter(o => today(o.created_at)).length;
-  const queue = orders.filter(o => o.status === 'received' || o.status === 'processing').length;
+  const queue = orders.filter(o => (o.status === 'received' || o.status === 'processing') && !awaitingPay(o)).length;
   const allTime = orders.reduce((s, o) => s + (o.payment_status === 'paid' ? Number(o.total_amount || 0) : 0), 0);
   const money = useCountUp(paidToday);
 
   const oCounts = { all: orders.length };
-  Object.keys(LIFE).forEach(k => { oCounts[k] = orders.filter(o => o.status === k).length; });
+  Object.keys(LIFE).forEach(k => { oCounts[k] = orders.filter(o => stage(o) === k).length; });
   const q = oQuery.trim().toLowerCase();
   const visOrders = orders
-    .filter(o => oFilter === 'all' || o.status === oFilter)
-    .filter(o => !q || (o.order_no || '').toLowerCase().includes(q) || (o.customer_name || '').toLowerCase().includes(q) || String(o.whatsapp_id || '').includes(q));
+    .filter(o => oFilter === 'all' || stage(o) === oFilter)
+    .filter(o => !q || (o.order_no || '').toLowerCase().includes(q) || (o.customer_name || '').toLowerCase().includes(q) || String(o.whatsapp_id || '').includes(q) || (o.delivery_address || '').toLowerCase().includes(q));
 
   const cCounts = { all: convos.length };
   Object.keys(TRIAGE).forEach(k => { cCounts[k] = convos.filter(c => c.status === k).length; });
@@ -1882,13 +1943,11 @@ function Dashboard({ token, merchant, onLogout }) {
       <Palette open={cmd} close={() => setCmd(false)} actions={cmdActions} />
 
       <aside className="rail">
-        <div className="brand">
+        <button className="brand" onClick={() => setView('orders')} title="Go to Orders"
+          style={{ background: 'none', border: 0, cursor: 'pointer', font: 'inherit', color: 'inherit', textAlign: 'left' }}>
           <Mark size={32} radius={9} />
-          <div style={{ minWidth: 0 }}>
-            <div className="dsp" style={{ fontSize: 16, lineHeight: 1.1 }}>Yanvio</div>
-            <div style={{ fontSize: 11.5, color: 'var(--faint)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{biz}</div>
-          </div>
-        </div>
+          <span className="dsp" style={{ fontSize: 16, lineHeight: 1.1 }}>Yanvio</span>
+        </button>
         <nav style={{ display: 'grid', gap: 2 }}>
           {NAV.map(n => (
             <button key={n.id} className={`navbtn${view === n.id ? ' on' : ''}`} onClick={() => setView(n.id)}>
@@ -1923,7 +1982,7 @@ function Dashboard({ token, merchant, onLogout }) {
             <>
               {showSetup && (
                 <SetupGuide
-                  products={products} pay={pay} orders={orders} channel={channel}
+                  products={products} pay={pay} orders={orders} channel={channel} me={me}
                   go={setView}
                   onDismiss={() => { store.set('yv_setup_hidden', '1'); setSetupHidden(true); }}
                 />
@@ -1952,7 +2011,8 @@ function Dashboard({ token, merchant, onLogout }) {
               </div>
 
               <div style={{ display: 'flex', gap: 8, marginBottom: 16, flexWrap: 'wrap', alignItems: 'center' }}>
-                {['all', 'received', 'processing', 'fulfilled', 'closed'].map(f => (
+                {['all', 'awaiting', 'received', 'processing', 'fulfilled', 'closed', 'cancelled']
+                  .filter(f => !['awaiting', 'cancelled'].includes(f) || oCounts[f] > 0 || oFilter === f).map(f => (
                   <button key={f} className={`chip${oFilter === f ? ' on' : ''}`} onClick={() => setOFilter(f)}>
                     {f === 'all' ? 'All' : LIFE[f].label}
                     <span className="mono" style={{ opacity: .65, fontSize: 11 }}>{oCounts[f]}</span>
@@ -1986,7 +2046,7 @@ function Dashboard({ token, merchant, onLogout }) {
               <div className="dockets">
                 {visOrders.map((o, i) => (
                   <div key={o.id} className="lift" style={{ animationDelay: `${Math.min(i, 8) * 40}ms` }}>
-                    <Docket o={o} onAdvance={advance} />
+                    <Docket o={o} onAdvance={advance} onPaid={markPaid} onCancel={cancelOrder} />
                   </div>
                 ))}
               </div>
@@ -2117,6 +2177,17 @@ function Dashboard({ token, merchant, onLogout }) {
                                 : <><div className="pprice mono">{gbp(p.price)}</div><div className="pmeta">per {p.unit}</div></>}
                             </div>
                             <div className="pacts">
+                              {shopVat?.vat_available && shopVat.vat_rate !== null && shopVat.vat_rate !== undefined && 'vat_rate' in p && (
+                                <select className="chip" aria-label={`VAT on ${p.name}`} title="VAT on this product and its options"
+                                  value={p.vat_rate === null ? '' : String(p.vat_rate)}
+                                  onChange={e => patchProduct(p.id, { vat_rate: e.target.value === '' ? null : Number(e.target.value) })}
+                                  style={{ cursor: 'pointer', paddingRight: 6 }}>
+                                  <option value="">VAT {Number(shopVat.vat_rate)}% (shop)</option>
+                                  {[0, 5, 20].filter(r => r !== Number(shopVat.vat_rate) || p.vat_rate === r).map(r => (
+                                    <option key={r} value={String(r)}>VAT {r}%</option>
+                                  ))}
+                                </select>
+                              )}
                               <Cam p={p} />
                               <button className="chip" onClick={() => patchProduct(p.id, { active: p.active ? 0 : 1 })}>
                                 {p.active ? 'Listed' : 'Hidden'}
@@ -2219,9 +2290,12 @@ function Dashboard({ token, merchant, onLogout }) {
             );
           })()}
 
-          {/* ═══ SETTINGS ═══ */}
+          {/* ═══ SETTINGS: the shop's setup page ═══ */}
           {view === 'settings' && (
-            <div style={{ maxWidth: 720, display: 'grid', gap: 15 }}>
+            <div style={{ maxWidth: 760, display: 'grid', gap: 15 }}>
+              <ShopSetup api={API} authFetch={authFetch} me={me} isNew={me?.setup_completed === false}
+                onMe={loadMe} onPay={loadPay} go={setView} />
+
               <div className="card lift" style={{ padding: 20 }}>
                 <div className="dsp" style={{ fontSize: 16, display: 'flex', alignItems: 'center', gap: 8 }}><Store size={17} />Your WhatsApp number</div>
                 <p style={{ fontSize: 13.5, color: 'var(--muted)', margin: '7px 0 14px', lineHeight: 1.55 }}>
@@ -2239,51 +2313,6 @@ function Dashboard({ token, merchant, onLogout }) {
                   </div>
                 )}
               </div>
-
-              <div className="card lift" style={{ padding: 20, animationDelay: '.05s' }}>
-                <div className="dsp" style={{ fontSize: 16, display: 'flex', alignItems: 'center', gap: 8 }}><CreditCard size={17} />Getting paid</div>
-                <p style={{ fontSize: 13.5, color: 'var(--muted)', margin: '7px 0 14px', lineHeight: 1.55 }}>
-                  Connect your own payment account so customer payments settle directly to your bank. Yanvio never holds your money.
-                </p>
-                {pay?.connected ? (
-                  <>
-                    <div style={{ background: 'var(--moss-soft)', color: 'var(--moss)', borderRadius: 11, padding: '11px 15px', fontSize: 13.5, fontWeight: 600 }}>
-                      Stripe connected — <span className="mono">{pay.account_id}</span>
-                    </div>
-                    {!pay.has_webhook && (
-                      <div style={{ marginTop: 12, background: 'var(--amber-soft)', color: 'var(--amber)', borderRadius: 11, padding: '11px 15px', fontSize: 13 }}>
-                        No signing secret saved yet — payments won't be marked paid until you add one below.
-                      </div>
-                    )}
-                    <div style={{ marginTop: 14, fontSize: 13, color: 'var(--muted)', lineHeight: 1.75 }}>
-                      <b style={{ color: 'var(--ink)' }}>One-time step in your Stripe dashboard</b><br />
-                      1. Developers → Webhooks → <b>Add endpoint</b><br />
-                      2. URL: <code className="mono" style={{ background: 'var(--line-soft)', padding: '2px 6px', borderRadius: 5, wordBreak: 'break-all' }}>{API}/webhook/stripe</code><br />
-                      3. Event: <b>checkout.session.completed</b><br />
-                      4. Copy the signing secret (<span className="mono">whsec_…</span>) and paste it here with your key.
-                    </div>
-                    <button className="chip" style={{ marginTop: 14, color: 'var(--ember)', borderColor: 'var(--ember)' }} onClick={dropPay}>Disconnect</button>
-                  </>
-                ) : (
-                  <>
-                    <label style={{ fontSize: 11.5, fontWeight: 700, letterSpacing: '.06em', textTransform: 'uppercase', color: 'var(--faint)' }}>Stripe secret key</label>
-                    <input className="inp mono" style={{ margin: '6px 0 12px' }} type="password" value={payForm.secret_key || ''}
-                      onChange={e => setPayForm(f => ({ ...f, secret_key: e.target.value }))} placeholder="sk_live_… or sk_test_…" />
-                    <label style={{ fontSize: 11.5, fontWeight: 700, letterSpacing: '.06em', textTransform: 'uppercase', color: 'var(--faint)' }}>Webhook signing secret</label>
-                    <input className="inp mono" style={{ marginTop: 6 }} type="password" value={payForm.webhook_secret || ''}
-                      onChange={e => setPayForm(f => ({ ...f, webhook_secret: e.target.value }))} placeholder="whsec_…" />
-                    {payMsg && <Err text={payMsg} />}
-                    <button className="btn" style={{ marginTop: 13 }} onClick={savePay} disabled={payBusy}>
-                      {payBusy ? 'Checking with Stripe…' : 'Connect Stripe'}
-                    </button>
-                    <p style={{ fontSize: 12.5, color: 'var(--faint)', marginTop: 11, lineHeight: 1.6 }}>
-                      Find your key in Stripe: Developers → API keys. Create the webhook first (URL <span className="mono" style={{ wordBreak: 'break-all' }}>{API}/webhook/stripe</span>, event <span className="mono">checkout.session.completed</span>) to get the signing secret. Both are encrypted and never shown again.
-                    </p>
-                  </>
-                )}
-              </div>
-
-              <OrderRules api={API} authFetch={authFetch} />
 
               <div className="card lift" style={{ padding: 20, animationDelay: '.1s' }}>
                 <div className="dsp" style={{ fontSize: 16 }}>Appearance</div>

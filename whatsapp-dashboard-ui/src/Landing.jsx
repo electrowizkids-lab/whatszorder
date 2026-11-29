@@ -41,9 +41,25 @@ function Mark({ size = 34, radius = 10 }) {
     );
   }
   return (
-    <img src="/yanvio-mark.png" alt="" width={size} height={size} onError={() => setFailed(true)}
+    <img src="/yanvio-icon.png" alt="" width={size} height={size} onError={() => setFailed(true)}
       style={{ display: 'block', objectFit: 'contain', flexShrink: 0 }} />
   );
+}
+
+// The whole logo in the footer, its lettering in Yanvio green for the
+// light background. Falls back to the icon and the name if the picture
+// is missing.
+function FootLogo() {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return (
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 11 }}>
+        <Mark size={36} radius={10} />
+        <span className="dsp" style={{ fontSize: 20, color: 'var(--ink)' }}>Yanvio</span>
+      </div>
+    );
+  }
+  return <img src="/yanvio-logo-light.png" alt="Yanvio" className="footlogo" onError={() => setFailed(true)} />;
 }
 
 const Err = ({ text }) => (
@@ -348,10 +364,6 @@ function HomePage({ go }) {
             </Reveal>
           ))}
         </div>
-        <div className="soon">
-          <h3 className="dsp">Launching soon</h3>
-          <p>Reach out for demos, details, and partnerships at <a href="mailto:info@yanvio.com">info@yanvio.com</a></p>
-        </div>
       </Reveal>
 
       <Reveal as="section" className="sec" style={{ paddingTop: 0 }}>
@@ -389,14 +401,6 @@ function HomePage({ go }) {
 /* ═══════════════════════════════════════════════════════════
    INNER PAGES — carried over unchanged
    ═══════════════════════════════════════════════════════════ */
-function SoonBox() {
-  return (
-    <div className="soon">
-      <h3 className="dsp">Launching soon</h3>
-      <p>Reach out for demos, details, and partnerships at <a href="mailto:info@yanvio.com">info@yanvio.com</a></p>
-    </div>
-  );
-}
 
 function AboutPage({ go }) {
   return (
@@ -469,7 +473,6 @@ function ServicesPage({ go }) {
             </div>
           ))}
         </div>
-        <SoonBox />
       </section>
 
       <section className="sec" style={{ paddingTop: 0 }}>
@@ -518,7 +521,6 @@ function ClientsPage({ go }) {
         <div className="kick">Service with a smile</div>
         <h2 className="dsp">Built on trust and collaboration</h2>
         <p className="lead">We're proud to work with innovative partners who share our commitment to excellence. Together, we create solutions that make an impact.</p>
-        <SoonBox />
       </section>
 
       <section className="sec" style={{ paddingTop: 0 }}>
@@ -756,17 +758,7 @@ function ContactPage() {
 /* ═══════════════════════════════════════════════════════════
    ARRIVAL — after Embedded Signup
    ═══════════════════════════════════════════════════════════ */
-function ConnectedPage({ go }) {
-  const step = (n, title, body) => (
-    <div style={{ display: 'flex', gap: 15, alignItems: 'flex-start', padding: '17px 0', borderTop: '1px solid var(--line)' }}>
-      <div style={{ width: 27, height: 27, borderRadius: '50%', flexShrink: 0, background: 'var(--green)',
-        color: '#fff', display: 'grid', placeItems: 'center', fontSize: 13, fontWeight: 700 }}>{n}</div>
-      <div>
-        <div style={{ fontWeight: 700, fontSize: 15.5, marginBottom: 4 }}>{title}</div>
-        <div style={{ fontSize: 14.5, lineHeight: 1.65, color: 'var(--ink-2)' }}>{body}</div>
-      </div>
-    </div>
-  );
+function ConnectedPage({ go, onLogin }) {
   return (
     <section className="sec" style={{ maxWidth: 680 }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 13, marginBottom: 10 }}>
@@ -779,21 +771,18 @@ function ConnectedPage({ go }) {
         carry on using WhatsApp exactly as you do today. Yanvio works alongside you, and steps back
         whenever you answer a customer yourself.
       </p>
-      {step(1, 'Log in with the number you just connected',
-        'Not your personal number — the business number your customers already message. We send a 6-digit code to it.')}
-      {step(2, 'Add what you sell',
-        'Three or four items is plenty to begin with. This becomes the list your customers tap through inside WhatsApp.')}
-      {step(3, 'Connect your Stripe account',
-        'Payments go straight from your customer to your own bank. Yanvio never holds your money at any point.')}
-      {step(4, 'Send yourself a test order',
-        'Message your own business number, type menu, and walk through it the way a customer would. Two minutes, and it tells you everything.')}
-      <div style={{ marginTop: 30, display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
-        <button className="btn" onClick={() => { go('home'); setTimeout(() => { window.location.hash = 'login'; }, 60); }}>
-          Log in to Yanvio
-        </button>
-        <span style={{ fontSize: 13.5, color: 'var(--ink-faint)' }}>
-          Just finished signing up? Give it a minute before logging in.
-        </span>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 24, alignItems: 'start' }}>
+        <div>
+          <div style={{ fontWeight: 700, fontSize: 16.5, marginBottom: 6 }}>Log in to set up your shop</div>
+          <p style={{ fontSize: 14.5, lineHeight: 1.65, color: 'var(--ink-2)', margin: 0 }}>
+            Use the business number you just connected, not your personal one. We send a 6-digit code to it on
+            WhatsApp, and then you go straight to your shop’s setup: your logo, address, payments, delivery and VAT.
+          </p>
+          <p style={{ fontSize: 13.5, color: 'var(--ink-faint)', marginTop: 12, lineHeight: 1.55 }}>
+            Just finished signing up? Give it a minute before asking for the code.
+          </p>
+        </div>
+        <div className="logincard"><LoginCard onLogin={onLogin} /></div>
       </div>
       <div style={{ marginTop: 30, padding: '15px 17px', background: 'var(--amber-soft)', borderRadius: 11,
         fontSize: 14, lineHeight: 1.65, color: 'var(--ink-2)' }}>
@@ -814,7 +803,7 @@ function ConnectedPage({ go }) {
    isn't ours. Telling them exactly what's coming, and what won't
    change, is the difference between finishing and closing the tab.
    ═══════════════════════════════════════════════════════════ */
-function SignupPage({ go }) {
+function SignupPage({ go, onLogin }) {
   const need = [
     ['A Facebook account',
       'Meta signs you in with Facebook, not with your WhatsApp number. Use your own Facebook login. If you manage a Facebook page for the business, use that account.'],
@@ -922,11 +911,9 @@ function SignupPage({ go }) {
             then stays on its own page. That means it worked. Do not press Get started again. Close
             the Meta tab, come back to this one, and log in with the WhatsApp number you connected.
           </div>
-          <button className="bigbtn" style={{ ...linkbtn, background: '#fff', color: 'var(--green)',
-            boxShadow: 'inset 0 0 0 1.5px var(--line)', padding: '11px 22px', fontSize: 14.5 }}
-            onClick={() => { go('home'); setTimeout(() => { window.location.hash = 'login'; }, 60); }}>
-            Log in to Yanvio
-          </button>
+          <div className="logincard" style={{ marginTop: 14, maxWidth: 420 }}>
+            <LoginCard onLogin={onLogin} />
+          </div>
         </div>
       </div>
 
@@ -1087,7 +1074,7 @@ const SUBS = {
   contact: "We'd love to hear from you",
   privacy: 'How Yanvio handles personal data',
   terms: 'The agreement between you and YANVIO LTD',
-  connected: 'Your WhatsApp is linked to Yanvio — here is what happens next',
+  connected: 'Your WhatsApp is linked to Yanvio. Log in below to set up your shop.',
   'connect-failed': 'Nothing was changed on your WhatsApp account',
   signup: 'About ten minutes, and nothing on your phone changes',
 };
@@ -1178,9 +1165,9 @@ export default function Landing({ onLogin }) {
         {page === 'clients' && <ClientsPage go={go} />}
         {page === 'contact' && <ContactPage />}
         {page === 'privacy' && <PrivacyPage />}
-        {page === 'connected' && <ConnectedPage go={go} />}
+        {page === 'connected' && <ConnectedPage go={go} onLogin={onLogin} />}
         {page === 'connect-failed' && <ConnectFailedPage go={go} />}
-        {page === 'signup' && <SignupPage go={go} />}
+        {page === 'signup' && <SignupPage go={go} onLogin={onLogin} />}
       </div>
 
       {home && (
@@ -1204,10 +1191,7 @@ export default function Landing({ onLogin }) {
       <div className="w">
         <footer className="sffoot">
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 11 }}>
-              <Mark size={30} radius={9} />
-              <span className="dsp" style={{ fontSize: 18, color: 'var(--ink)' }}>Yanvio</span>
-            </div>
+            <FootLogo />
             <div>Turn WhatsApp conversations into automated order workflows — simple, scalable, and built for SMEs.</div>
           </div>
           <div>
@@ -1220,7 +1204,7 @@ export default function Landing({ onLogin }) {
           <div>
             <h5>Get in touch</h5>
             <div><a href="mailto:info@yanvio.com" style={{ color: 'var(--green-2)', fontWeight: 600 }}>info@yanvio.com</a></div>
-            <div>6 Winstanley Lane<br />Milton Keynes MK5 7BT<br />United Kingdom</div>
+            <div>Milton Keynes, United Kingdom</div>
             <div style={{ marginTop: 8 }}>Open Mon–Fri, 9am–6pm</div>
           </div>
         </footer>
@@ -1451,12 +1435,6 @@ const CSS = `
 .tags{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
 .tags span{padding:9px 17px;border-radius:24px;background:rgba(255,255,255,.13);font-size:14.5px}
 
-.soon{background:var(--amber-soft);border:1px solid #F3E2C0;border-radius:16px;padding:26px 24px;
-  margin-top:36px;text-align:center}
-.soon h3{font-size:21px;font-weight:800;letter-spacing:-.02em}
-.soon p{font-size:15.5px;color:var(--ink-2);margin-top:9px;line-height:1.6}
-.soon a{color:var(--green-2);font-weight:700}
-
 .vals{display:grid;grid-template-columns:1fr 1fr;gap:22px;margin-top:36px}
 .val{padding:22px;background:#fff;border:1px solid var(--line);border-radius:14px}
 .val h4{font-size:16.5px;font-weight:700;margin-bottom:7px}
@@ -1501,6 +1479,7 @@ const CSS = `
 .sffoot button{background:none;border:none;color:var(--ink-2);font-size:14px;cursor:pointer;
   padding:0 0 6px;display:block;font-family:inherit}
 .sffoot button:hover{color:var(--green-2)}
+.footlogo{height:52px;width:auto;display:block;margin:0 0 14px}
 .legal{border-top:1px solid var(--line);padding:20px 0 40px;font-size:12.5px;color:var(--ink-faint);line-height:1.7}
 
 /* ── responsive ── */
