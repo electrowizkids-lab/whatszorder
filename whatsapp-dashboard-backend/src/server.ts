@@ -25,6 +25,7 @@ import { receiptRoute, ensureReceiptToken, receiptUrl, vatLinesOf, vatNumberFrom
 import { cardRoute, drawnCardsProblem } from './cards';
 import { handlePartnerAdded, handleAccountUpdateOther, onboardingConfigProblems } from './onboarding';
 import { verifyStripeEvent, webhookSecretForOrder, saveStripeAccount, getStripeAccount } from './stripe';
+import { billingWebhook, publicPlans, billingGuard, billingRouter, adminRouter, isAdmin, botGate, billingStartup } from './billing';
 
 dotenv.config();
 
@@ -375,6 +376,22 @@ app.post('/webhook', async (req: Request, res: Response) => {
     }
     if (!isNew) return;
 
+    // ── NO ACTIVE YANVIO PLAN: the bot says nothing (billing.ts) ──
+    // The message is saved above, and it reaches the shop's WhatsApp
+    // Business app as always. An optional reply, set on the Admin page.
+    const gate = await botGate(merchantId, customerPhone);
+    if (!gate.ok) {
+      if (gate.reply) {
+        try {
+          const wamid = await sendText(channel, customerPhone, gate.reply);
+          await saveMessage(merchantId, customerId, 'outbound', gate.reply, wamid);
+        } catch (replyError: any) {
+          console.error('❌ Paused reply failed:', replyError.response?.data?.error?.message || replyError.message);
+        }
+      }
+      return;
+    }
+
     // ── THE BOT TAKES A LOOK ──
     const handled = await handleIncomingMessage({
       channel, merchantId, customerId, customerPhone, customerName, message,
@@ -540,10 +557,22 @@ app.post('/webhook/stripe', async (req: Request, res: Response) => {
 });
 
 // ─────────────────────────────────────────────────────────────
+// YANVIO SUBSCRIPTIONS (billing.ts): Stripe tells Yanvio about each
+// shop's plan, and the website shows the plans on sale. Both public.
+// ─────────────────────────────────────────────────────────────
+app.post('/webhook/billing', billingWebhook);
+app.get('/public/plans', publicPlans);
+
+// ─────────────────────────────────────────────────────────────
 // AUTH (public) + PROTECTION for everything below
 // ─────────────────────────────────────────────────────────────
 app.use('/api/auth', authRouter);
 app.use('/api', requireAuth);
+// A shop without an active Yanvio plan can look but not change anything;
+// its own plan and Yanvio's Admin page stay open.
+app.use('/api', billingGuard);
+app.use('/api/billing', billingRouter);
+app.use('/api/admin', adminRouter);
 
 // ─────────────────────────────────────────────────────────────
 // FRONTEND API — merchant-scoped
@@ -559,6 +588,7 @@ app.get('/api/me', async (req: AuthedRequest, res: Response) => {
       merchant: m[0] || null,
       channel: channel ? { display_number: channel.display_number, status: 'active' } : null,
       ...(await shopProfile(req.merchantId!)),
+      is_admin: isAdmin(req.merchantId),
     });
   } catch (e) {
     console.error('Error fetching profile:', e);
@@ -1228,4 +1258,5 @@ server.listen(PORT, async () => {
   else console.log('🎨 Product cards ready: items without a photo get a drawn card');
   if (process.env.MENU_CARDS === 'off') console.warn('⚠️  MENU_CARDS=off: every shop gets the list menu, not the photo cards.');
   await testDbConnection();
+  await billingStartup();
 });
