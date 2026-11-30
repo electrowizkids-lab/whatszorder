@@ -12,6 +12,7 @@
 // Self-contained on purpose: App.jsx only needs to import this.
 // ─────────────────────────────────────────────────────────────
 import { useState, useEffect, useRef } from 'react';
+import PricingPage from './Pricing';
 
 const API = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 
@@ -21,7 +22,7 @@ const API = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 const SIGNUP_URL = import.meta.env.VITE_SIGNUP_URL || '';
 
 const SITE_NAV = [
-  ['home', 'Home'], ['about', 'About'], ['services', 'Services'],
+  ['home', 'Home'], ['about', 'About'], ['services', 'Services'], ['pricing', 'Pricing'],
   ['clients', 'Clients'], ['contact', 'Contact'],
 ];
 
@@ -1062,7 +1063,7 @@ function LoginCard({ onLogin }) {
    THE SITE
    ═══════════════════════════════════════════════════════════ */
 const TITLES = {
-  about: 'About us', services: 'Our services', clients: 'Our clients',
+  about: 'About us', services: 'Our services', pricing: 'Pricing', clients: 'Our clients',
   contact: 'Contact us', privacy: 'Privacy Policy', terms: 'Terms of Service',
   connected: "You're connected", 'connect-failed': "That didn't finish",
   signup: 'Connect your WhatsApp',
@@ -1070,6 +1071,7 @@ const TITLES = {
 const SUBS = {
   about: 'Behind the scenes at Yanvio',
   services: 'Just say the word — we can automate it',
+  pricing: 'One simple price for everything your shop needs',
   clients: 'Built on trust and collaboration',
   contact: "We'd love to hear from you",
   privacy: 'How Yanvio handles personal data',
@@ -1078,7 +1080,7 @@ const SUBS = {
   'connect-failed': 'Nothing was changed on your WhatsApp account',
   signup: 'About ten minutes, and nothing on your phone changes',
 };
-const DEEP = ['privacy', 'terms', 'connected', 'connect-failed', 'signup'];
+const DEEP = ['privacy', 'terms', 'connected', 'connect-failed', 'signup', 'pricing'];
 
 export default function Landing({ onLogin }) {
   const [page, setPage] = useState('home');
@@ -1162,6 +1164,7 @@ export default function Landing({ onLogin }) {
         {home && <HomePage go={go} />}
         {page === 'about' && <AboutPage go={go} />}
         {page === 'services' && <ServicesPage go={go} />}
+        {page === 'pricing' && <PricingPage api={API} go={go} />}
         {page === 'clients' && <ClientsPage go={go} />}
         {page === 'contact' && <ContactPage />}
         {page === 'privacy' && <PrivacyPage />}

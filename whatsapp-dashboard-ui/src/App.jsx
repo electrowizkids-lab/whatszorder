@@ -21,6 +21,7 @@ import {
 import { io } from 'socket.io-client';
 import Landing from './Landing';
 import ShopSetup from './ShopSetup';
+import { useBilling, BillingBanner, PlanCard, ReadOnlyNotice, AdminPage, AdminIcon } from './Billing';
 
 const API = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 
@@ -1687,8 +1688,11 @@ function Dashboard({ token, merchant, onLogout }) {
   const authFetch = useCallback(async (url, opts = {}) => {
     const r = await fetch(url, { ...opts, headers: { ...(opts.headers || {}), Authorization: `Bearer ${token}` } });
     if (r.status === 401) { onLogout(); throw new Error('unauthorized'); }
+    // 402: no active Yanvio plan, so nothing can be changed (Billing.jsx says why)
+    if (r.status === 402) { try { window.dispatchEvent(new Event('yanvio:readonly')); } catch {} }
     return r;
   }, [token, onLogout]);
+  const billing = useBilling(API, authFetch, setView);
 
   /* loaders */
   const loadConvos = useCallback(async () => {
@@ -1929,8 +1933,10 @@ function Dashboard({ token, merchant, onLogout }) {
   const setupDone = products.length > 0 && Boolean(pay?.connected) && orders.length > 0;
   const showSetup = !loading && !setupHidden && !setupDone;
 
+  // Yanvio's own Admin page, for the shops in ADMIN_MERCHANT_IDS only
+  const nav = me?.is_admin ? [...NAV, { id: 'admin', label: 'Admin', icon: AdminIcon }] : NAV;
   const cmdActions = [
-    ...NAV.map(n => ({ label: `Go to ${n.label}`, icon: n.icon, run: () => setView(n.id) })),
+    ...nav.map(n => ({ label: `Go to ${n.label}`, icon: n.icon, run: () => setView(n.id) })),
     { label: dark ? 'Switch to light theme' : 'Switch to dark theme', icon: dark ? Sun : Moon, run: () => setDark(!dark) },
     { label: 'Show orders needing action', icon: Clock, run: () => { setView('orders'); setOFilter('received'); } },
     { label: 'Show all orders', icon: Receipt, run: () => { setView('orders'); setOFilter('all'); setOQuery(''); } },
@@ -1949,7 +1955,7 @@ function Dashboard({ token, merchant, onLogout }) {
           <span className="dsp" style={{ fontSize: 16, lineHeight: 1.1 }}>Yanvio</span>
         </button>
         <nav style={{ display: 'grid', gap: 2 }}>
-          {NAV.map(n => (
+          {nav.map(n => (
             <button key={n.id} className={`navbtn${view === n.id ? ' on' : ''}`} onClick={() => setView(n.id)}>
               <n.icon size={17} />{n.label}
               {n.id === 'orders' && queue > 0 && <span className="navcount mono">{queue}</span>}
@@ -1967,7 +1973,7 @@ function Dashboard({ token, merchant, onLogout }) {
 
       <div className="main">
         <header className="topbar">
-          <div className="dsp" style={{ fontSize: 17 }}>{NAV.find(n => n.id === view)?.label}</div>
+          <div className="dsp" style={{ fontSize: 17 }}>{nav.find(n => n.id === view)?.label}</div>
           <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center' }}>
             <button className="kbd" onClick={() => setCmd(true)}><Command size={13} /><span className="mono">K</span></button>
             <button className="iconbtn" onClick={() => setDark(!dark)} title="Switch theme">
@@ -1977,6 +1983,7 @@ function Dashboard({ token, merchant, onLogout }) {
         </header>
 
         <div className="page">
+          <BillingBanner billing={billing} go={setView} api={API} authFetch={authFetch} />
           {/* ═══ ORDERS ═══ */}
           {view === 'orders' && (
             <>
@@ -2290,11 +2297,17 @@ function Dashboard({ token, merchant, onLogout }) {
             );
           })()}
 
+          {/* ═══ ADMIN: Yanvio's own page (ADMIN_MERCHANT_IDS only) ═══ */}
+          {view === 'admin' && me?.is_admin && <AdminPage api={API} authFetch={authFetch} />}
+
           {/* ═══ SETTINGS: the shop's setup page ═══ */}
           {view === 'settings' && (
             <div style={{ maxWidth: 760, display: 'grid', gap: 15 }}>
+              {/* Your Yanvio plan: first when it needs doing, otherwise after the setup */}
+              <PlanCard billing={billing} api={API} authFetch={authFetch} place="top" />
               <ShopSetup api={API} authFetch={authFetch} me={me} isNew={me?.setup_completed === false}
                 onMe={loadMe} onPay={loadPay} go={setView} />
+              <PlanCard billing={billing} api={API} authFetch={authFetch} place="after" />
 
               <div className="card lift" style={{ padding: 20 }}>
                 <div className="dsp" style={{ fontSize: 16, display: 'flex', alignItems: 'center', gap: 8 }}><Store size={17} />Your WhatsApp number</div>
@@ -2326,9 +2339,11 @@ function Dashboard({ token, merchant, onLogout }) {
         </div>
       </div>
 
+      <ReadOnlyNotice go={setView} />
+
       {/* mobile tabs */}
       <nav className="tabbar">
-        {NAV.map(n => (
+        {nav.map(n => (
           <button key={n.id} className={`tabbtn${view === n.id ? ' on' : ''}`} onClick={() => setView(n.id)}>
             <n.icon size={19} />{n.label}
             {n.id === 'orders' && queue > 0 && (
