@@ -16,7 +16,7 @@ import {
   Search, Send, Clock, Loader, CheckCircle2, X, Phone, LogOut,
   Plus, Trash2, ArrowUp, ArrowDown, CreditCard, Store, Receipt,
   MessagesSquare, Tags, SlidersHorizontal, Sun, Moon,
-  TrendingUp, Inbox, ChevronRight, Circle, ImagePlus, MapPin, Menu,
+  TrendingUp, Inbox, ChevronRight, ChevronDown, Circle, ImagePlus, MapPin, Menu,
 } from 'lucide-react';
 import { io } from 'socket.io-client';
 import Landing from './Landing';
@@ -116,10 +116,38 @@ body{background:var(--paper)}
   color:var(--muted);display:grid;place-items:center;cursor:pointer;transition:.12s}
 .iconbtn:hover{color:var(--ink);border-color:var(--faint)}
 .iconbtn:disabled{opacity:.35;cursor:default}
-.kbd{display:flex;align-items:center;gap:7px;padding:6px 7px 6px 11px;border:1px solid var(--line);
-  border-radius:10px;background:var(--card);color:var(--faint);font-size:13px;cursor:pointer;min-height:34px}
-.kbd:hover{border-color:var(--faint);color:var(--muted)}
-.kbdkey{font-size:10.5px;padding:2px 6px;border-radius:6px;background:var(--line-soft);color:var(--muted)}
+/* the account menu, top right on computers and tablets: the shop's logo (or
+   first letter) and name; its menu has Settings, Dark mode and Log out */
+.acct-wrap{position:relative;min-width:0}
+.acct{display:flex;align-items:center;gap:9px;max-width:260px;min-width:0;padding:4px 10px 4px 4px;border:1px solid var(--line);
+  border-radius:999px;background:var(--card);color:var(--ink);cursor:pointer;font-family:inherit;transition:border-color .12s,box-shadow .12s}
+.acct:hover{border-color:var(--faint)}
+.acct[aria-expanded="true"]{border-color:var(--indigo);box-shadow:0 0 0 3px var(--indigo-soft)}
+.acct-av{border-radius:50%;background:var(--indigo-soft);color:var(--indigo);display:grid;place-items:center;font-weight:700;
+  flex-shrink:0;overflow:hidden}
+.acct-av img{width:100%;height:100%;object-fit:cover;display:block;background:#fff}
+.acct-name{font-size:13.5px;font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acct-chev{flex-shrink:0;color:var(--faint);transition:transform .15s}
+.acct[aria-expanded="true"] .acct-chev{transform:rotate(180deg)}
+.acct-menu{position:absolute;top:calc(100% + 8px);right:0;width:290px;max-width:calc(100vw - 24px);background:var(--card);
+  border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow-lg);padding:6px;z-index:60;
+  max-height:calc(100vh - 72px);max-height:calc(100dvh - 72px);overflow-y:auto;overscroll-behavior:contain}
+.acct-head{display:flex;align-items:center;gap:11px;padding:10px 10px 12px;margin-bottom:6px;border-bottom:1px solid var(--line)}
+.acct-biz{font-weight:700;font-size:14px;line-height:1.3;overflow-wrap:anywhere}
+.acct-phone{font-size:12px;color:var(--muted);margin-top:2px}
+.acct-item{width:100%;display:flex;align-items:center;gap:11px;padding:9px 10px;border:none;background:none;color:var(--ink);
+  font-size:14px;border-radius:9px;cursor:pointer;text-align:left;min-height:40px}
+.acct-item:hover,.acct-item:focus-visible{background:var(--line-soft);outline:none}
+.acct-item svg{color:var(--muted);flex-shrink:0}
+.acct-hint{margin-left:auto;font-size:11px;padding:2px 6px;border-radius:6px;background:var(--line-soft);color:var(--muted)}
+.acct-sep{height:1px;background:var(--line);margin:6px 4px}
+.acct-item.acct-out,.acct-item.acct-out svg{color:var(--ember)}
+.switch{margin-left:auto;width:34px;height:20px;border-radius:999px;background:var(--line);position:relative;flex-shrink:0;
+  transition:background .15s}
+.switch::after{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;
+  box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .15s}
+.switch.on{background:var(--indigo)}
+.switch.on::after{transform:translateX(14px)}
 /* the ☰ button: phones only (computers and tablets have the menu down the left) */
 .menubtn{display:none;position:relative}
 .menudot{position:absolute;top:7px;right:7px;width:8px;height:8px;border-radius:50%;background:var(--ember);
@@ -261,7 +289,7 @@ body{background:var(--paper)}
 @media (max-width:980px){ .kpis{grid-template-columns:1fr 1fr} .dockets{grid-template-columns:1fr} }
 @media (max-width:760px){
   .rail{display:none}
-  .kbd,.deskonly{display:none}
+  .acct-wrap{display:none}
   .menubtn{display:grid;width:42px;height:42px}
   .toptitle{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .toast{left:12px;right:12px;bottom:calc(74px + env(safe-area-inset-bottom))}
@@ -297,6 +325,14 @@ body{background:var(--paper)}
    ═══════════════════════════════════════════════════════════ */
 const gbp = (n) => '£' + Number(n || 0).toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const gbp0 = (n) => '£' + Number(n || 0).toLocaleString('en-GB', { maximumFractionDigits: 0 });
+// A WhatsApp number written the way people read it: +44 7700 900122
+const phoneShow = (p) => {
+  const s = String(p || '').replace(/\D/g, '');
+  if (s.length === 12 && s.startsWith('442')) return `+44 ${s.slice(2, 4)} ${s.slice(4, 8)} ${s.slice(8)}`;
+  if (s.length === 12 && s.startsWith('44')) return `+44 ${s.slice(2, 6)} ${s.slice(6)}`;
+  if (s.length === 12 && s.startsWith('91')) return `+91 ${s.slice(2, 7)} ${s.slice(7)}`;
+  return s ? '+' + s : '';
+};
 
 function ago(ts) {
   if (!ts) return '';
@@ -1590,7 +1626,7 @@ function Palette({ open, close, actions }) {
       <div className="palette pop" role="dialog">
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '14px 16px', borderBottom: '1px solid var(--line)' }}>
           <Search size={16} color="var(--faint)" />
-          <input autoFocus value={q} placeholder="Jump to…"
+          <input autoFocus value={q} placeholder="Search pages and actions…" aria-label="Search pages and actions"
             onChange={e => { setQ(e.target.value); setI(0); }}
             onKeyDown={e => {
               if (e.key === 'ArrowDown') { e.preventDefault(); setI(x => Math.min(x + 1, list.length - 1)); }
@@ -1611,6 +1647,77 @@ function Palette({ open, close, actions }) {
         </div>
       </div>
     </>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════
+   ACCOUNT MENU — top right on computers and tablets (phones have ☰)
+   The shop's logo, or its first letter, and its name. The menu has
+   the login number, Settings, Dark mode, Quick actions and Log out.
+   ═══════════════════════════════════════════════════════════ */
+function ShopAvatar({ logo, initial, size }) {
+  return (
+    <span className="acct-av" style={{ width: size, height: size, fontSize: Math.round(size * 0.46) }} aria-hidden="true">
+      {logo ? <img src={logo} alt="" /> : initial}
+    </span>
+  );
+}
+
+function AccountMenu({ biz, phone, logo, dark, setDark, onSettings, onQuick, onLogout, isMac }) {
+  const [open, setOpen] = useState(false);
+  const wrap = useRef(null);
+  const btn = useRef(null);
+  const list = useRef(null);
+  useEffect(() => {
+    if (!open) return undefined;
+    const items = () => [...(list.current?.querySelectorAll('[role^="menuitem"]') || [])];
+    const tap = (e) => { if (wrap.current && !wrap.current.contains(e.target)) setOpen(false); };
+    const key = (e) => {
+      if (e.key === 'Escape') { setOpen(false); btn.current?.focus(); }
+      if (e.key === 'Tab') setOpen(false);                          // moving on: the menu closes
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const all = items(); if (!all.length) return;
+        e.preventDefault();
+        const i = all.indexOf(document.activeElement);
+        all[e.key === 'ArrowDown' ? (i + 1) % all.length : (i <= 0 ? all.length - 1 : i - 1)].focus();
+      }
+    };
+    document.addEventListener('pointerdown', tap);
+    document.addEventListener('keydown', key);
+    const f = requestAnimationFrame(() => items()[0]?.focus());   // the keyboard carries on from here
+    return () => { cancelAnimationFrame(f); document.removeEventListener('pointerdown', tap); document.removeEventListener('keydown', key); };
+  }, [open]);
+  const initial = (biz || 'Y').trim().charAt(0).toUpperCase();
+  const run = (fn) => () => { setOpen(false); fn(); };
+  return (
+    <div className="acct-wrap" ref={wrap}>
+      <button ref={btn} className="acct" onClick={() => setOpen(o => !o)} title={biz}
+        aria-haspopup="menu" aria-expanded={open} aria-controls="yv-account">
+        <ShopAvatar logo={logo} initial={initial} size={28} />
+        <span className="acct-name">{biz}</span>
+        <ChevronDown size={15} className="acct-chev" aria-hidden="true" />
+      </button>
+      {open && (
+        <div id="yv-account" className="acct-menu pop" role="menu" aria-label="Your account" ref={list}>
+          <div className="acct-head">
+            <ShopAvatar logo={logo} initial={initial} size={38} />
+            <div style={{ minWidth: 0 }}>
+              <div className="acct-biz">{biz}</div>
+              {phone && <div className="acct-phone mono">{phoneShow(phone)}</div>}
+            </div>
+          </div>
+          <button role="menuitem" className="acct-item" onClick={run(onSettings)}><SlidersHorizontal size={16} />Settings</button>
+          <button role="menuitemcheckbox" aria-checked={dark} className="acct-item" onClick={() => setDark(!dark)}>
+            <Moon size={16} />Dark mode<span className={`switch${dark ? ' on' : ''}`} aria-hidden="true" />
+          </button>
+          <button role="menuitem" className="acct-item" onClick={run(onQuick)}>
+            <Search size={16} />Quick actions<span className="acct-hint mono">{isMac ? '⌘K' : 'Ctrl K'}</span>
+          </button>
+          <div className="acct-sep" role="separator" />
+          <button role="menuitem" className="acct-item acct-out" onClick={run(onLogout)}><LogOut size={16} />Log out</button>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1685,7 +1792,7 @@ function Dashboard({ token, merchant, onLogout }) {
   const menuBtn = useRef(null);
   const closeMenu = useCallback(() => { setMenuOpen(false); menuBtn.current?.focus(); }, []);
   const goTo = (v) => { setView(v); setMenuOpen(false); };
-  // Ctrl K on Windows, ⌘K on a Mac, for the "Jump to…" box
+  // Ctrl K on Windows, ⌘K on a Mac: Quick actions, from the keyboard
   const isMac = useMemo(() => { try { return /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent); } catch { return false; } }, []);
 
   // The dashboard lives at yanvio.com/. A logged-in shop that opens yanvio.com/pricing
@@ -2017,14 +2124,10 @@ function Dashboard({ token, merchant, onLogout }) {
       <div className="main">
         <header className="topbar">
           <div className="dsp toptitle" style={{ fontSize: 17 }}>{nav.find(n => n.id === view)?.label}</div>
-          <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center', flexShrink: 0 }}>
-            {/* computers: a search box for every page and action (Ctrl K / ⌘K) */}
-            <button className="kbd" onClick={() => setCmd(true)} title={`Jump to a page or action (${isMac ? '⌘K' : 'Ctrl K'})`}>
-              <Search size={14} /><span>Jump to…</span><span className="mono kbdkey">{isMac ? '⌘K' : 'Ctrl K'}</span>
-            </button>
-            <button className="iconbtn deskonly" onClick={() => setDark(!dark)} title="Switch theme" aria-label="Switch theme">
-              {dark ? <Sun size={16} /> : <Moon size={16} />}
-            </button>
+          <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center', minWidth: 0 }}>
+            {/* computers and tablets: your shop, with Settings, Dark mode and Log out */}
+            <AccountMenu biz={biz} phone={me?.merchant?.login_phone} logo={me?.logo_url} dark={dark} setDark={setDark}
+              onSettings={() => setView('settings')} onQuick={() => setCmd(true)} onLogout={onLogout} isMac={isMac} />
             {/* phones: the menu, with every page and Log out */}
             <button ref={menuBtn} className="iconbtn menubtn" onClick={() => setMenuOpen(true)}
               aria-label="Open the menu" aria-expanded={menuOpen} aria-controls="yv-menu">
@@ -2391,7 +2494,7 @@ function Dashboard({ token, merchant, onLogout }) {
                 <div className="dsp" style={{ fontSize: 16 }}>Your account</div>
                 <p style={{ fontSize: 13.5, color: 'var(--muted)', margin: '7px 0 14px', lineHeight: 1.55 }}>
                   {me?.merchant?.login_phone
-                    ? <>You log in with <b className="mono" style={{ color: 'var(--ink)' }}>+{me.merchant.login_phone}</b>, by a code sent to WhatsApp.</>
+                    ? <>You log in with <b className="mono" style={{ color: 'var(--ink)', whiteSpace: 'nowrap' }}>{phoneShow(me.merchant.login_phone)}</b>, by a code sent to WhatsApp.</>
                     : <>You log in with your WhatsApp number, by a code sent to WhatsApp.</>}
                 </p>
                 <button className="chip" onClick={onLogout}><LogOut size={14} />Log out</button>
