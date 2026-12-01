@@ -1,13 +1,17 @@
-// src/Landing.jsx — Yanvio public site · "The Stage"
+// src/Landing.jsx — Yanvio public site · "High Street"
 // ─────────────────────────────────────────────────────────────
-// Built around the one moment that sells this product: a customer
-// texts, and a paid order lands on the merchant's screen. That
-// moment is the hero, at full size, playing on a loop — not a
-// feature buried three sections down.
+// A shop front for shops. The green fascia and the striped awning
+// run across the top of every page. The home page opens on the shop
+// window, and behind the glass plays the one moment that sells this
+// product: a customer texts, and a paid order lands on the
+// merchant's screen (the Stage, unchanged from the previous build).
 //
-// Everything else on the page exists to explain what you just
-// watched. The inner pages (About / Services / Clients / Contact /
-// Privacy) are carried over unchanged from the previous build.
+// Everything else on the home page explains what you just watched:
+// one order from start to finish, the price on a till receipt (read
+// live from /public/plans), who it's for, the questions shops ask,
+// and the shutter going up. The inner pages (About / Services /
+// Clients / Contact / Privacy) keep their words and take on the new
+// look through the shared styles.
 //
 // Self-contained on purpose: App.jsx only needs to import this.
 // ─────────────────────────────────────────────────────────────
@@ -67,6 +71,39 @@ const Err = ({ text }) => (
   <div style={{ marginTop: 12, background: '#FDECEC', color: '#C0392B', fontSize: 13,
     padding: '9px 12px', borderRadius: 9, lineHeight: 1.45 }}>{text}</div>
 );
+
+/* ═══════════════════════════════════════════════════════════
+   PRICES — read live from the server, like the Pricing page
+   Change the price or the free trial on the Admin page and the
+   home page follows within a minute. Until the answer arrives,
+   or if it never does, every line that needs a price says
+   something that is still true.
+   ═══════════════════════════════════════════════════════════ */
+const pence = (p) => '£' + ((Number(p) || 0) / 100).toFixed(2);
+const pounds = (p) => { const n = (Number(p) || 0) / 100; return '£' + (Number.isInteger(n) ? String(n) : n.toFixed(2)); };
+
+function usePlans() {
+  const [d, setD] = useState(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let live = true;
+    fetch(`${API}/public/plans`)
+      .then(r => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+      .then(j => { if (live) setD(j); })
+      .catch(() => { if (live) setFailed(true); });
+    return () => { live = false; };
+  }, []);
+  const plans = d?.available ? d.plans || [] : [];
+  // the cheapest plan: "£20 a month", or "from £20" when there are several
+  const first = plans.reduce((a, p) => (!a || p.price_pence < a.price_pence ? p : a), null);
+  return {
+    ready: Boolean(d) || failed,
+    first,
+    many: plans.length > 1,
+    vat: d?.vat_rate ?? 20,
+    trial: first ? (d?.trial_days ?? 0) : 0,
+  };
+}
 
 /* ═══════════════════════════════════════════════════════════
    REVEAL — sections arrive as you reach them
@@ -305,95 +342,280 @@ function OrderStage() {
 }
 
 /* ═══════════════════════════════════════════════════════════
-   HOME
+   HOME — the High Street
+   The shop window first, with the Stage playing behind the
+   glass. Then one order from start to finish, the price on a
+   till receipt, who it's for, the questions asked at the
+   counter, the shutter going up, and the way in for shops that
+   are already with us.
    ═══════════════════════════════════════════════════════════ */
-function HomePage({ go }) {
-  return (
-    <>
-      <Reveal as="section" className="sec" style={{ paddingTop: 54 }}>
-        <div className="kick">What just happened</div>
-        <h2 className="dsp">Nobody downloaded anything.<br />Nobody rang anybody.</h2>
-        <p className="lead">
-          Your customer used the app already on their phone. You got an order you can pack,
-          with the money already in your account. That is the entire product.
-        </p>
-        <div className="three">
-          {[
-            ['They text your number', 'The same number on your shopfront and your van. No new app, no account to make, no link to remember.'],
-            ['Yanvio takes it from there', 'Your price list, their basket, the total, the payment. All inside the chat, in the time it takes to boil a kettle.'],
-            ['You pack it', 'It lands on your screen the second the money clears. One tap marks it done and texts your customer.'],
-          ].map(([h, p], i) => (
-            <Reveal className="c" key={h} delay={i * 90}>
-              <div className="n">{i + 1}</div>
-              <h3 className="dsp">{h}</h3><p>{p}</p>
-            </Reveal>
-          ))}
-        </div>
-      </Reveal>
+const Arrow = () => (
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2"
+    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></svg>
+);
 
-      <div className="band bandround">
-        <div className="w">
-          <div className="bandgrid">
-            <Reveal>
-              <div className="bkick">Why it's different</div>
-              <h2 className="dsp" style={{ color: '#fff' }}>Your number. Your money.<br />Your customers.</h2>
-            </Reveal>
-            <div className="bcols">
-              {[
-                ['Keep the number you have', 'Yanvio works alongside the WhatsApp Business app already on your phone. Your chats, your contacts, your history — nothing moves.'],
-                ['Answer whenever you like', 'Pick up your phone and reply and Yanvio steps back from that conversation automatically. It never talks over you.'],
-                ['Payments go straight to you', 'Connect your own Stripe account. Money moves from your customer to your bank. Yanvio never holds a penny of it.'],
-                ['Nothing for customers to learn', 'No app, no sign-up, no password. They already know how to send you a message.'],
-              ].map(([h, p], i) => (
-                <Reveal className="bcol" key={h} delay={i * 70}>
-                  <h4>{h}</h4><p>{p}</p>
-                </Reveal>
-              ))}
-            </div>
-          </div>
+function HomeHero({ go, price }) {
+  // Until the prices arrive, the line under the button says something
+  // that is true either way.
+  const note = price.trial > 0 ? `Free for ${price.trial} days · no card needed` : 'Set up in about ten minutes';
+  return (
+    <section className="hs-hero" id="top">
+      <div className="hs-herotext">
+        <p className="hs-kick">For shops whose customers already WhatsApp them</p>
+        <h1 className="dsp">Your shop, open on WhatsApp.</h1>
+        <p className="hs-sub">
+          Customers message you, pick from your shelves and pay, day or night. You just pack and hand over.
+        </p>
+        <div className="hs-cta">
+          <button className="hs-btn" onClick={() => go('signup')}>Open your WhatsApp shop <Arrow /></button>
+          <span className="hs-note" key={note}>{note}</span>
         </div>
       </div>
 
-      <Reveal as="section" className="sec">
-        <div className="kick">We solve real problems</div>
-        <h2 className="dsp">What can we do for you?</h2>
-        <div className="three">
-          {PRODUCTS.map(([h, p], i) => (
-            <Reveal className="c" key={h} delay={i * 90}>
-              <div className="n">{i + 1}</div>
-              <h3 className="dsp">{h}</h3><p>{p}</p>
-            </Reveal>
-          ))}
+      <div className="hs-shop">
+        <div className="hs-sign" aria-hidden="true">
+          <span className="hs-cord" />
+          <span className="hs-board"><b>OPEN</b><small>ON WHATSAPP · 24/7</small></span>
+        </div>
+        <div className="hs-window" role="img"
+          aria-label="A customer orders paper cups and wooden cutlery from Hamilton Supplies on WhatsApp and pays £14.00. At the same moment the order lands on the shop's Yanvio screen, first awaiting payment, then paid.">
+          <OrderStage />
+        </div>
+        <div className="hs-sill" aria-hidden="true" />
+      </div>
+    </section>
+  );
+}
+
+const STORY = [
+  ['8:02 pm', 'Sam messages “menu”', 'chat'],
+  ['8:03 pm', 'Taps, adds and pays in the chat', 'card'],
+  ['8:03 pm', 'It lands on your screen, already paid', 'docket'],
+  ['8:40 am', 'You pack it. One tap tells Sam.', 'bag'],
+];
+
+function StoryPic({ kind }) {
+  if (kind === 'chat') return (
+    <div className="hs-pic col" aria-hidden="true">
+      <span className="hs-me">menu</span>
+      <span className="hs-them">Swipe to browse, then tap <b>Add</b>.</span>
+    </div>
+  );
+  if (kind === 'card') return (
+    <div className="hs-pic" aria-hidden="true">
+      <span className="hs-prod">Salmon bagel</span>
+      <span className="hs-paypill">Pay £16.20</span>
+    </div>
+  );
+  if (kind === 'docket') return (
+    <div className="hs-pic col" aria-hidden="true">
+      <span className="hs-new"><i />New order</span>
+      <span className="hs-mini"><b>#2077 · Sam</b><span>Paid £16.20</span></span>
+    </div>
+  );
+  return (
+    <div className="hs-pic" aria-hidden="true">
+      <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#1D221F" strokeWidth="1.5"
+        strokeLinecap="round" strokeLinejoin="round">
+        <path d="M5 8h14l-1.2 11.2a2 2 0 0 1-2 1.8H8.2a2 2 0 0 1-2-1.8z" /><path d="M9 8V6.5a3 3 0 0 1 6 0V8" />
+      </svg>
+      <span className="hs-them">Your order is<br />on its way!</span>
+    </div>
+  );
+}
+
+function HomeStory() {
+  return (
+    <section className="hs-band" id="story">
+      <div className="w">
+        <div className="hs-story">
+          <Reveal className="hs-head">
+            <p className="hs-kick">How it works</p>
+            <h2 className="dsp">One order, start to finish.</h2>
+          </Reveal>
+          <ol className="hs-steps">
+            {STORY.map(([time, text, kind], i) => (
+              <Reveal as="li" className="hs-step" key={text} delay={i * 90}>
+                <span className="hs-time">{time}</span>
+                <StoryPic kind={kind} />
+                <p>{text}</p>
+              </Reveal>
+            ))}
+          </ol>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+const RECEIPT = [
+  'ORDERS IN WHATSAPP', 'SWIPEABLE PRODUCT CARDS', 'BASKET + DELIVERY ADDRESS', 'PAY BUTTON (STRIPE)',
+  'MONEY TO YOUR ACCOUNT', 'MIN. ORDER + DELIVERY FEE', 'VAT RECEIPTS', 'YOUR LOGO ON THE MENU', 'LIVE ORDERS SCREEN',
+];
+
+function HomeReceipt({ go, price }) {
+  const { first, many, vat, trial, ready } = price;
+  const yearly = first?.interval === 'year';
+  const lead = `${first ? (many ? 'Simple plans' : yearly ? 'One yearly price' : 'One monthly price') : 'One simple price'}. No commission, no setup fee, cancel any time.`;
+  return (
+    <section className="hs-receipt" id="receipt">
+      <Reveal className="hs-rtext">
+        <p className="hs-kick">Pricing</p>
+        <h2 className="dsp">Everything’s on the receipt.</h2>
+        <p className="hs-sub">{lead}</p>
+        <div className="hs-rbtns">
+          <button className="hs-btn" onClick={() => go('signup')}>{trial > 0 ? `Start free for ${trial} days` : 'Get started'}</button>
+          <button className="hs-link" onClick={() => go('pricing')}>See the Pricing page</button>
         </div>
       </Reveal>
-
-      <Reveal as="section" className="sec" style={{ paddingTop: 0 }}>
-        <div className="kick">Getting going</div>
-        <h2 className="dsp">Set up in an afternoon</h2>
-        <div className="three">
-          {[
-            ['Connect your WhatsApp', 'One link, a few taps, done. You keep using your phone exactly as you do now.'],
-            ['Add what you sell', 'Items, sizes, prices, photos. Change them whenever you like and the chat updates instantly.'],
-            ['Connect your bank', 'Link your own Stripe account and start taking payments the same day.'],
-          ].map(([h, p], i) => (
-            <Reveal className="c" key={h} delay={i * 90}>
-              <div className="n">{i + 1}</div>
-              <h3 className="dsp">{h}</h3><p>{p}</p>
-            </Reveal>
-          ))}
+      <Reveal className="hs-rwrap" delay={120}>
+        <div className="hs-till">
+          <div className="hs-tear top" aria-hidden="true" />
+          <div className="hs-paper">
+            <div className="hs-rhead"><b>YANVIO</b><span>WHATSAPP ORDERING FOR SHOPS</span><span>MILTON KEYNES · UK</span></div>
+            <div className="hs-rule" />
+            {RECEIPT.map(t => <div className="hs-row" key={t}><span>{t}</span><span>✓</span></div>)}
+            <div className="hs-rule" />
+            <div className="hs-row"><span>COMMISSION ON SALES</span><span>£0.00</span></div>
+            <div className="hs-row"><span>SETUP FEE</span><span>£0.00</span></div>
+            <div className="hs-rule" />
+            {first ? (
+              <>
+                <div className="hs-row big"><span>{many ? 'PLANS FROM' : yearly ? 'YEARLY' : 'MONTHLY'}</span><span>{pence(first.price_pence)}</span></div>
+                {vat > 0 && <div className="hs-row"><span>VAT {vat}%</span><span>{pence(first.price_pence * vat / 100)}</span></div>}
+                {trial > 0 && <div className="hs-row hi"><span>FIRST {trial} DAYS</span><span>FREE</span></div>}
+              </>
+            ) : ready ? (
+              <div className="hs-row big"><span>PRICE</span><span>ASK US</span></div>
+            ) : (
+              <div className="hs-wait" role="status" aria-label="Loading the price" />
+            )}
+            <div className="hs-rule" />
+            <div className="hs-rfoot">
+              {trial > 0 && <span>NO CARD NEEDED TO START</span>}
+              <span>CANCEL ANY TIME</span>
+            </div>
+            <div className="hs-barcode" aria-hidden="true" />
+            <div className="hs-rfoot"><span>THANK YOU FOR SHOPPING LOCAL</span></div>
+          </div>
+          <div className="hs-tear bottom" aria-hidden="true" />
         </div>
       </Reveal>
+    </section>
+  );
+}
 
-      <section className="close">
-        <Reveal>
-          <h2 className="dsp">Ready to take orders this week?</h2>
-          <p>Connect your WhatsApp in about five minutes. Nothing on your phone changes.</p>
-          <div style={{ display: 'flex', gap: 12, justifyContent: 'center', flexWrap: 'wrap' }}>
-            <button className="bigbtn" onClick={() => go('signup')}>Connect your WhatsApp</button>
-            <button className="bigbtn" style={{ background: 'transparent', color: 'var(--green)',
-              boxShadow: 'inset 0 0 0 1.5px var(--line)' }} onClick={() => go('contact')}>Talk to us first</button>
+// What's in each shop window: (width, height, corners, colour)
+const g = (w, h, r, c, k) => <span key={k} style={{ width: w, height: h, borderRadius: r, background: c }} />;
+const SHOPFRONTS = [
+  ['Bakery', '#B5522B', 'right', [g(26, 16, '12px 12px 4px 4px', '#C98B4A', 1), g(26, 16, '12px 12px 4px 4px', '#B9783A', 2)]],
+  ['Butcher', '#7A1E3A', 'left', [g(18, 24, 9, '#C8505F', 1), g(18, 24, 9, '#B03E4E', 2), g(18, 24, 9, '#C8505F', 3)]],
+  ['Corner shop', '#4F6B2C', 'right', [g(16, 22, 4, '#E0A33C', 1), g(16, 30, 4, '#3E7CB0', 2), g(16, 18, 4, '#C45B3B', 3)]],
+  ['Wholesaler', '#1F4E79', 'left', [g(24, 20, 3, '#C7A36B', 1),
+    <span key={2} className="hs-pile">{g(24, 14, 3, '#B98F57', 'a')}{g(24, 20, 3, '#C7A36B', 'b')}</span>,
+    g(24, 20, 3, '#B98F57', 3)]],
+  ['Farm shop', '#5E4A2E', 'right', [g(20, 20, '50%', '#D9542F', 1), g(20, 20, '50%', '#E39A2D', 2), g(20, 20, '50%', '#6E9A3A', 3)]],
+];
+
+function HomeShops() {
+  return (
+    <section className="hs-band" id="shops">
+      <div className="w">
+        <div className="hs-shops">
+          <Reveal className="hs-head">
+            <p className="hs-kick">Who it’s for</p>
+            <h2 className="dsp">Made for the high street.</h2>
+          </Reveal>
+          <div className="hs-fronts">
+            {SHOPFRONTS.map(([name, c, door, goods], i) => (
+              <Reveal className="hs-front" key={name} delay={i * 70} style={{ '--c': c }}>
+                <div className="hs-fname">{name}</div>
+                <div className="hs-fstripes" aria-hidden="true" />
+                <div className="hs-fscallop" aria-hidden="true" />
+                <div className={`hs-fbody ${door}`} aria-hidden="true">
+                  {door === 'left' && <span className="hs-door"><i /></span>}
+                  <span className="hs-fwin">{goods}</span>
+                  {door === 'right' && <span className="hs-door"><i /></span>}
+                </div>
+                <div className="hs-fstep" aria-hidden="true" />
+              </Reveal>
+            ))}
+          </div>
+          <p className="hs-anyone">…and anyone whose customers already WhatsApp them.</p>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function HomeCounter({ go, price }) {
+  const { first, many, trial } = price;
+  const cost = first
+    ? `${many ? 'From ' : ''}${pounds(first.price_pence)} ${first.interval === 'year' ? 'a year' : 'a month'} + VAT${trial > 0 ? ` after a ${trial}-day free trial` : ''}. No commission, ever.`
+    : 'One simple price, and no commission, ever. The Pricing page has today’s price.';
+  const qa = [
+    ['Do my customers need an app?', 'No. They order in WhatsApp, the app they already have.'],
+    ['Do I keep my number?', 'Yes. Yanvio works alongside your WhatsApp Business app, and you can still reply yourself.'],
+    ['Who holds the money?', 'You do. Payments go into your own Stripe account, then your bank.'],
+    ['What does it cost?', cost],
+  ];
+  return (
+    <section className="hs-counter" id="counter">
+      <Reveal><h2 className="dsp">Questions at the counter</h2></Reveal>
+      <div className="hs-qa">
+        {qa.map(([q, a]) => (
+          <div className="hs-q" key={q}><h3 className="dsp">{q}</h3><p>{a}</p></div>
+        ))}
+      </div>
+      <div><button className="hs-link" onClick={() => go('pricing')}>More answers on the Pricing page</button></div>
+    </section>
+  );
+}
+
+function HomeShutter({ go }) {
+  return (
+    <section className="hs-shutter" id="open">
+      <div className="w">
+        <Reveal className="hs-shutin">
+          <h2 className="dsp">Lift the shutter on your WhatsApp shop.</h2>
+          <p>About ten minutes to set up. Nothing changes on your phone.</p>
+          <div className="hs-shutbtns">
+            <button className="hs-btn amber" onClick={() => go('signup')}>Open your WhatsApp shop</button>
+            <button className="hs-link light" onClick={() => go('contact')}>Talk to us first</button>
           </div>
         </Reveal>
+      </div>
+    </section>
+  );
+}
+
+function HomePage({ go, price, onLogin }) {
+  return (
+    <>
+      <div className="w"><HomeHero go={go} price={price} /></div>
+      <HomeStory />
+      <div className="w"><HomeReceipt go={go} price={price} /></div>
+      <HomeShops />
+      <div className="w"><HomeCounter go={go} price={price} /></div>
+      <HomeShutter go={go} />
+
+      {/* the way in for shops that are already with us (the nav's Log in lands here) */}
+      <section className="hs-doorway">
+        <div className="w">
+          <div className="loginsec">
+            <Reveal className="loginpitch">
+              <p className="hs-kick">Already with us?</p>
+              <h2 className="dsp">Your orders are waiting</h2>
+              <p className="hs-sub">
+                Sign in with the WhatsApp number you registered. We'll text you a six-digit code —
+                no password to forget, nothing to reset at six in the morning.
+              </p>
+            </Reveal>
+            <Reveal delay={120}>
+              <div className="logincard"><LoginCard onLogin={onLogin} /></div>
+            </Reveal>
+          </div>
+        </div>
       </section>
     </>
   );
@@ -1086,6 +1308,7 @@ export default function Landing({ onLogin }) {
   const [page, setPage] = useState('home');
   const [menu, setMenu] = useState(false);
   const [stuck, setStuck] = useState(false);
+  const price = usePlans();
 
   useEffect(() => {
     const fromHash = () => {
@@ -1103,6 +1326,12 @@ export default function Landing({ onLogin }) {
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
 
+  // The browser tab says which page this is; the dashboard takes over after login.
+  useEffect(() => {
+    document.title = page === 'home' ? 'Yanvio · Your shop, open on WhatsApp' : `${TITLES[page] || 'Yanvio'} · Yanvio`;
+  }, [page]);
+  useEffect(() => () => { document.title = 'Yanvio'; }, []);
+
   const go = (p) => { setPage(p); setMenu(false); window.scrollTo({ top: 0, behavior: 'smooth' }); };
   const home = page === 'home';
 
@@ -1110,112 +1339,78 @@ export default function Landing({ onLogin }) {
     <div className="sf">
       <style>{CSS}</style>
 
-      <div className={`awning ${home ? 'tall' : 'short'}`} style={{ position: 'relative' }}>
-        <div className={`navwrap${stuck ? ' stuck' : ''}`}>
-          <div className="w">
-            <nav className="sfnav">
-              <button className="sflogo dsp" onClick={() => go('home')} aria-label="Yanvio home">
-                <img src="/yanvio-mark.png" alt="Yanvio" className="navmark" />
-              </button>
-              <button className="burger" onClick={() => setMenu(m => !m)}>{menu ? '✕' : '☰'}</button>
-              <div className={`menu${menu ? ' open' : ''}`}>
-                {SITE_NAV.map(([id, label]) => (
-                  <button key={id} className={`mlink${page === id ? ' on' : ''}`} onClick={() => go(id)}>{label}</button>
-                ))}
-                <a href="#login" className="mlink" onClick={() => { setMenu(false); setPage('home'); }}>Log in</a>
-                <button className="navlink" onClick={() => go('signup')}>Get started</button>
-              </div>
-            </nav>
-          </div>
-        </div>
-
+      {/* the fascia: stays at the top as you scroll */}
+      <div className={`navwrap${stuck ? ' stuck' : ''}`}>
         <div className="w">
-          {home && (
-            <section className="hero">
-              <div className="herotop">
-                <div className="badge">
-                  <span className="bdot" />
-                  Meta-approved WhatsApp Tech Provider · Registered in the UK
-                </div>
-                <h1 className="dsp">A text message in.<br /><u>A paid order out.</u></h1>
-                <p>
-                  Your customers message the number they already have. Yanvio takes the order,
-                  takes the payment, and puts it on your screen ready to pack.
-                </p>
-                <div className="herocta">
-                  <button className="bigbtn amber" onClick={() => go('signup')}>Connect your WhatsApp</button>
-                  <a href="#login" className="ghost" style={{ textDecoration: 'none' }}>Log in</a>
-                </div>
-              </div>
-              <OrderStage />
-            </section>
-          )}
-
-          {!home && (
-            <div className="phead">
-              <h1 className="dsp">{TITLES[page]}</h1>
-              <p className="kk">{SUBS[page]}</p>
+          <nav className="sfnav">
+            <button className="sflogo" onClick={() => go('home')} aria-label="Yanvio home">
+              <img src="/yanvio-mark.png" alt="Yanvio" className="navmark" />
+            </button>
+            <button className="burger" onClick={() => setMenu(m => !m)} aria-expanded={menu}
+              aria-label={menu ? 'Close the menu' : 'Open the menu'}>{menu ? '✕' : '☰'}</button>
+            <div className={`menu${menu ? ' open' : ''}`}>
+              {SITE_NAV.map(([id, label]) => (
+                <button key={id} className={`mlink${page === id ? ' on' : ''}`} onClick={() => go(id)}>{label}</button>
+              ))}
+              <a href="#login" className="mlink" onClick={() => { setMenu(false); setPage('home'); }}>Log in</a>
+              <button className="navlink" onClick={() => go('signup')}>Open your shop</button>
             </div>
-          )}
+          </nav>
         </div>
       </div>
 
-      <div className="w">
-        {home && <HomePage go={go} />}
-        {page === 'about' && <AboutPage go={go} />}
-        {page === 'services' && <ServicesPage go={go} />}
-        {page === 'pricing' && <PricingPage api={API} go={go} />}
-        {page === 'clients' && <ClientsPage go={go} />}
-        {page === 'contact' && <ContactPage />}
-        {page === 'privacy' && <PrivacyPage />}
-        {page === 'connected' && <ConnectedPage go={go} onLogin={onLogin} />}
-        {page === 'connect-failed' && <ConnectFailedPage go={go} />}
-        {page === 'signup' && <SignupPage go={go} onLogin={onLogin} />}
+      {/* the striped awning, on every page */}
+      <div className="hs-awning" aria-hidden="true">
+        <div className="hs-stripes" />
+        <div className="hs-scallops" />
       </div>
 
-      {home && (
+      {home ? <HomePage go={go} price={price} onLogin={onLogin} /> : (
         <div className="w">
-          <section className="loginsec">
-            <Reveal className="loginpitch">
-              <div className="kick">Already with us?</div>
-              <h2 className="dsp">Your orders are waiting</h2>
-              <p>
-                Sign in with the WhatsApp number you registered. We'll text you a six-digit code —
-                no password to forget, nothing to reset at six in the morning.
-              </p>
-            </Reveal>
-            <Reveal delay={120}>
-              <div className="logincard"><LoginCard onLogin={onLogin} /></div>
-            </Reveal>
-          </section>
+          <header className="phead">
+            <h1 className="dsp">{TITLES[page]}</h1>
+            <p className="kk">{SUBS[page]}</p>
+          </header>
+          {page === 'about' && <AboutPage go={go} />}
+          {page === 'services' && <ServicesPage go={go} />}
+          {page === 'pricing' && <PricingPage api={API} go={go} />}
+          {page === 'clients' && <ClientsPage go={go} />}
+          {page === 'contact' && <ContactPage />}
+          {page === 'privacy' && <PrivacyPage />}
+          {page === 'connected' && <ConnectedPage go={go} onLogin={onLogin} />}
+          {page === 'connect-failed' && <ConnectFailedPage go={go} />}
+          {page === 'signup' && <SignupPage go={go} onLogin={onLogin} />}
         </div>
       )}
 
-      <div className="w">
-        <footer className="sffoot">
-          <div>
-            <FootLogo />
-            <div>Turn WhatsApp conversations into automated order workflows — simple, scalable, and built for SMEs.</div>
+      <footer className="hs-foot">
+        <div className="w">
+          <div className="sffoot">
+            <div>
+              <FootLogo />
+              <div>Turn WhatsApp conversations into automated order workflows — simple, scalable, and built for SMEs.</div>
+              <div className="hs-trust"><i />Meta-approved WhatsApp Tech Provider · Registered in the UK</div>
+            </div>
+            <div>
+              <h5>Quick links</h5>
+              {SITE_NAV.slice(1).map(([id, label]) => (
+                <button key={id} onClick={() => go(id)}>{label}</button>
+              ))}
+              <button onClick={() => go('privacy')}>Privacy Policy</button>
+            </div>
+            <div>
+              <h5>Get in touch</h5>
+              <div><a href="mailto:info@yanvio.com" style={{ color: 'var(--green-2)', fontWeight: 600 }}>info@yanvio.com</a></div>
+              <div>Milton Keynes, United Kingdom</div>
+              <div style={{ marginTop: 8 }}>Open Mon–Fri, 9am–6pm</div>
+            </div>
           </div>
-          <div>
-            <h5>Quick links</h5>
-            {SITE_NAV.slice(1).map(([id, label]) => (
-              <button key={id} onClick={() => go(id)}>{label}</button>
-            ))}
-            <button onClick={() => go('privacy')}>Privacy Policy</button>
+          <div className="legal">
+            Yanvio is operated by YANVIO LTD, a company registered in England and Wales, company number 17382620.
+            Registered office: 6 Winstanley Lane, Milton Keynes, MK5 7BT, United Kingdom. © 2026 YANVIO LTD. All rights reserved.
           </div>
-          <div>
-            <h5>Get in touch</h5>
-            <div><a href="mailto:info@yanvio.com" style={{ color: 'var(--green-2)', fontWeight: 600 }}>info@yanvio.com</a></div>
-            <div>Milton Keynes, United Kingdom</div>
-            <div style={{ marginTop: 8 }}>Open Mon–Fri, 9am–6pm</div>
-          </div>
-        </footer>
-        <div className="legal">
-          Yanvio is operated by YANVIO LTD, a company registered in England and Wales, company number 17382620.
-          Registered office: 6 Winstanley Lane, Milton Keynes, MK5 7BT, United Kingdom. © 2026 YANVIO LTD. All rights reserved.
         </div>
-      </div>
+      </footer>
     </div>
   );
 }
@@ -1224,70 +1419,103 @@ export default function Landing({ onLogin }) {
    STYLE
    ═══════════════════════════════════════════════════════════ */
 const CSS = `
+@import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,500..800;1,9..144,500..800&family=Hanken+Grotesk:wght@400..800&display=swap');
+
 .sf{
   --green:#14483A; --green-2:#1B5E4A; --green-ink:#0E3529; --green-deep:#0B2C22;
-  --cream:#FCFCFA; --amber:#F0A830; --amber-soft:#FDF3E1;
-  --ink:#1A1D1B; --ink-2:#565C58; --ink-faint:#8E948F; --line:#E6E9E6;
-  background:var(--cream); color:var(--ink); min-height:100vh; overflow-x:hidden;
+  --cream:#F5EFE3; --paper:#FBF6EA; --card:#FFFDF8; --stripe:#FBF6EA;
+  --amber:#F0A830; --amber-soft:#FDF3E1;
+  --ink:#1D221F; --ink-2:#4E544F; --ink-faint:#656B66; --line:#E4DAC6; --dots:#CDBF9F;
+  background:var(--cream); color:var(--ink); min-height:100vh;
+  /* clip, not hidden: hidden would stop the fascia staying at the top */
+  overflow-x:hidden; overflow-x:clip;
+  font-family:'Hanken Grotesk','Inter Tight',system-ui,sans-serif;
 }
 .sf *{box-sizing:border-box}
-.sf .w{max-width:1120px;margin:0 auto;padding:0 24px}
-.sf .dsp{color:var(--ink)}
+.sf .w{max-width:1200px;margin:0 auto;padding:0 24px}
+.sf .dsp{color:var(--ink);font-family:'Fraunces',Georgia,serif;letter-spacing:-.02em}
 .sf .mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+.sf :focus-visible{outline:3px solid var(--green-2);outline-offset:3px}
 
-.awning{background:var(--green);position:relative;color:#fff;
-  background-image:radial-gradient(1100px 440px at 78% -8%,rgba(240,168,48,.17),transparent 62%),
-                   radial-gradient(760px 340px at 8% 108%,rgba(27,94,74,.85),transparent 68%)}
-.awning.tall{padding-bottom:58px}
-.awning.short{padding-bottom:44px}
-.awning::after{content:'';position:absolute;left:0;right:0;bottom:-21px;height:22px;
-  background:var(--green);z-index:1;
-  -webkit-mask:radial-gradient(circle 21px at 50% 0,#0000 99%,#000) 50% 0/44px 100% repeat-x;
-  mask:radial-gradient(circle 21px at 50% 0,#0000 99%,#000) 50% 0/44px 100% repeat-x;
-  transform:scaleY(-1)}
-
-.navwrap{position:sticky;top:0;z-index:50;transition:box-shadow .25s,background .25s,backdrop-filter .25s}
-.navwrap.stuck{box-shadow:0 2px 24px rgba(0,0,0,.26);background:rgba(14,53,41,.9);backdrop-filter:blur(12px)}
-.sfnav{display:flex;align-items:center;gap:14px;padding:15px 0}
+/* ── the fascia ── */
+.navwrap{position:sticky;top:0;z-index:50;background-color:var(--green);
+  background-image:linear-gradient(rgba(0,0,0,.22),rgba(0,0,0,.22));transition:box-shadow .25s}
+.navwrap.stuck{box-shadow:0 2px 24px rgba(0,0,0,.26)}
+.sfnav{display:flex;align-items:center;gap:14px;padding:14px 0;min-height:72px}
 .sflogo{background:none;border:none;padding:0;cursor:pointer;display:flex;align-items:center}
-.navmark{height:36px;width:auto;display:block;object-fit:contain;
-  filter:drop-shadow(0 2px 6px rgba(0,0,0,.18));transition:transform .2s,filter .2s}
-.sflogo:hover .navmark{transform:translateY(-1px);filter:drop-shadow(0 5px 12px rgba(0,0,0,.26))}
-.menu{display:flex;gap:4px;margin-left:auto;align-items:center}
-.mlink{background:none;border:none;color:rgba(255,255,255,.74);font-size:14.5px;font-weight:600;
-  padding:9px 14px;border-radius:9px;cursor:pointer;transition:.16s;position:relative;font-family:inherit}
-.mlink:hover,.mlink.on{color:#fff}
-.mlink.on::after{content:'';position:absolute;left:14px;right:14px;bottom:2px;height:2px;border-radius:2px;background:var(--amber)}
-.navlink{padding:9px 18px;border-radius:9px;text-decoration:none;font-weight:700;font-size:14px;
-  background:var(--amber);color:var(--green-ink);margin-left:8px;transition:.16s;
-  border:none;cursor:pointer;font-family:inherit}
-.navlink:hover{filter:brightness(1.07);transform:translateY(-1px)}
+.navmark{height:40px;width:auto;display:block;object-fit:contain;transition:transform .2s}
+.sflogo:hover .navmark{transform:translateY(-1px)}
+.menu{display:flex;gap:2px;margin-left:auto;align-items:center}
+.mlink{background:none;border:none;color:rgba(255,248,236,.82);font-size:15px;font-weight:600;text-decoration:none;
+  padding:10px 13px;border-radius:9px;cursor:pointer;transition:.16s;position:relative;font-family:inherit}
+.mlink:hover,.mlink.on{color:#FFF8EC}
+/* Log in is a link, and the app's ".yv a{color:inherit}" would paint it dark */
+.sf a.mlink{color:rgba(255,248,236,.82)}
+.sf a.mlink:hover{color:#FFF8EC}
+.mlink.on::after{content:'';position:absolute;left:13px;right:13px;bottom:3px;height:2px;border-radius:2px;background:var(--amber)}
+.navlink{padding:11px 18px;border-radius:12px;font-weight:800;font-size:15px;min-height:44px;
+  background:var(--amber);color:#1D221F;margin-left:10px;transition:.16s;border:none;cursor:pointer;font-family:inherit}
+.navlink:hover{background:#F5B649;transform:translateY(-1px)}
 .burger{display:none;margin-left:auto;background:rgba(255,255,255,.14);border:none;color:#fff;
-  width:38px;height:38px;border-radius:9px;cursor:pointer;font-size:17px}
+  width:44px;height:44px;border-radius:10px;cursor:pointer;font-size:18px}
 
-/* ── hero ── */
-/* .sf .dsp sets ink for the whole site, which out-specifies a bare
-   .hero h1 and paints the headline near-black on dark green. These
-   two selectors carry more weight, so white wins on the awning. */
-.sf .hero h1,.sf .phead h1{color:#fff}
-.hero{padding:26px 0 0;text-align:center}
-.herotop{max-width:820px;margin:0 auto}
-.badge{display:inline-flex;align-items:center;gap:9px;background:rgba(255,255,255,.1);
-  border:1px solid rgba(255,255,255,.17);color:rgba(255,255,255,.9);font-size:12.5px;font-weight:600;
-  padding:7px 15px;border-radius:30px;letter-spacing:.01em;backdrop-filter:blur(6px)}
-.bdot{width:7px;height:7px;border-radius:50%;background:#4ADE80;box-shadow:0 0 0 0 rgba(74,222,128,.6);
-  animation:bpulse 2.4s infinite}
+/* ── the awning: green and cream stripes, scalloped edge ── */
+.hs-awning{--sw:56px;--sh:28px;--stripes:44px;position:relative;z-index:2;filter:drop-shadow(0 6px 6px rgba(0,0,0,.12))}
+.hs-stripes,.hs-scallops{background:repeating-linear-gradient(90deg,var(--green) 0 var(--sw),var(--stripe) var(--sw) calc(var(--sw) * 2))}
+.hs-stripes{height:var(--stripes)}
+.hs-scallops{height:var(--sh);
+  -webkit-mask:radial-gradient(circle at 50% 0,#000 var(--sh),transparent calc(var(--sh) + .5px)) 0 0/var(--sw) var(--sh) repeat-x;
+  mask:radial-gradient(circle at 50% 0,#000 var(--sh),transparent calc(var(--sh) + .5px)) 0 0/var(--sw) var(--sh) repeat-x}
+
+/* ── home: the shop window ── */
+.hs-kick{font-family:'Fraunces',Georgia,serif;font-style:italic;font-weight:500;font-size:21px;line-height:1.3;color:var(--green);text-wrap:balance}
+.hs-sub{font-size:clamp(18px,1.5vw,21px);line-height:1.55;color:var(--ink-2);max-width:40ch;text-wrap:pretty}
+.hs-hero{padding:24px 0 96px;display:flex;flex-direction:column;align-items:center}
+.hs-herotext{display:flex;flex-direction:column;gap:14px;align-items:center;text-align:center;max-width:920px}
+.sf .hs-hero h1{font-weight:800;font-size:clamp(38px,5.2vw,76px);line-height:.95;letter-spacing:-.03em;text-wrap:balance}
+.hs-hero .hs-sub{max-width:48ch}
+.hs-cta{display:flex;flex-wrap:wrap;gap:10px 22px;align-items:center;justify-content:center;margin-top:4px}
+.hs-btn{display:inline-flex;align-items:center;justify-content:center;gap:10px;border:none;cursor:pointer;font-family:inherit;
+  background:var(--green);color:#FFF8EC;font-weight:800;font-size:18px;padding:17px 28px;border-radius:14px;min-height:52px;
+  box-shadow:0 6px 0 rgba(0,0,0,.25);transition:transform .15s,box-shadow .15s,background .15s;text-decoration:none}
+.hs-btn:hover{background:var(--green-2);transform:translateY(-2px);box-shadow:0 8px 0 rgba(0,0,0,.25)}
+.hs-btn:active{transform:translateY(3px);box-shadow:0 3px 0 rgba(0,0,0,.25)}
+.hs-btn.amber{background:var(--amber);color:#1D221F}
+.hs-btn.amber:hover{background:#F5B649}
+.hs-note{font-size:15px;font-weight:600;color:var(--ink-2);animation:hsFade .5s ease both}
+.hs-link{background:none;border:none;padding:8px 0;font-family:inherit;font-weight:700;font-size:16px;color:var(--green);
+  cursor:pointer;min-height:44px;text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:5px;
+  text-decoration-color:rgba(20,72,58,.35)}
+.hs-link:hover{text-decoration-color:var(--green)}
+.hs-link.light{color:#FFF8EC;text-decoration-color:rgba(255,248,236,.45)}
+.hs-link.light:hover{text-decoration-color:#FFF8EC}
+
+.hs-shop{position:relative;width:100%;max-width:1080px;margin:28px auto 0;padding-top:34px}
+.hs-sign{position:absolute;z-index:3;top:0;right:70px;display:flex;flex-direction:column;align-items:center;
+  transform-origin:50% 0;animation:hsSwing 5s ease-in-out infinite}
+.hs-cord{width:2px;height:34px;background:#3A3F3B}
+.hs-board{background:var(--amber);color:#1D221F;border-radius:12px;padding:10px 18px 9px;text-align:center;
+  box-shadow:0 10px 22px -10px rgba(0,0,0,.45);display:flex;flex-direction:column;gap:1px}
+.hs-board b{font-family:'Fraunces',Georgia,serif;font-weight:800;font-size:28px;line-height:1}
+.hs-board small{font-size:10.5px;font-weight:800;letter-spacing:.14em}
+/* The glass: the old hero's green and glow, a little darker behind the
+   window, and the Stage's own font, so it plays exactly as it always has. */
+.hs-window{position:relative;overflow:hidden;border:14px solid var(--green);
+  border-radius:50% 50% 18px 18px/120px 120px 18px 18px;background-color:var(--green);
+  background-image:linear-gradient(115deg,transparent 30%,rgba(255,255,255,.05) 36%,transparent 43%,transparent 62%,rgba(255,255,255,.035) 66%,transparent 70%),
+    radial-gradient(900px 420px at 78% -8%,rgba(240,168,48,.17),transparent 62%),
+    radial-gradient(700px 340px at 8% 108%,rgba(27,94,74,.85),transparent 68%),
+    linear-gradient(rgba(0,0,0,.3),rgba(0,0,0,.3));
+  padding:clamp(36px,4vw,52px) clamp(14px,4.5vw,56px) 34px;
+  box-shadow:inset 0 0 0 4px rgba(255,255,255,.12),0 44px 70px -40px rgba(29,34,31,.6);
+  font-family:'Inter Tight',system-ui,sans-serif;color:#fff}
+.hs-sill{height:20px;margin:0 -16px;border-radius:6px;background-color:var(--green);
+  background-image:linear-gradient(rgba(0,0,0,.28),rgba(0,0,0,.28));box-shadow:0 12px 20px -12px rgba(0,0,0,.5)}
+@keyframes hsSwing{0%,100%{transform:rotate(5deg)}50%{transform:rotate(-3deg)}}
+@keyframes hsFade{from{opacity:0}to{opacity:1}}
+@keyframes hsBlink{0%,100%{opacity:1}50%{opacity:.35}}
+@keyframes hsShim{0%{background-position:100% 50%}100%{background-position:0 50%}}
 @keyframes bpulse{0%{box-shadow:0 0 0 0 rgba(74,222,128,.55)}70%{box-shadow:0 0 0 9px rgba(74,222,128,0)}100%{box-shadow:0 0 0 0 rgba(74,222,128,0)}}
-.hero h1{font-size:clamp(34px,5.3vw,58px);line-height:1.04;letter-spacing:-.035em;font-weight:800;margin:16px 0 0}
-.hero h1 u{text-decoration:none;color:var(--amber)}
-.hero p{font-size:clamp(16px,1.75vw,18.5px);line-height:1.58;color:rgba(255,255,255,.84);margin:15px auto 0;max-width:56ch}
-.herocta{display:flex;gap:13px;align-items:center;margin-top:22px;flex-wrap:wrap;justify-content:center}
-.bigbtn.amber{background:var(--amber);color:var(--green-ink);margin-top:0;box-shadow:0 10px 28px rgba(240,168,48,.3)}
-.bigbtn.amber:hover{background:#F5B649;transform:translateY(-2px)}
-.ghost{background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.22);color:#fff;
-  padding:15px 30px;border-radius:12px;font-size:16px;font-weight:700;cursor:pointer;
-  transition:.16s;font-family:inherit}
-.ghost:hover{background:rgba(255,255,255,.17)}
 
 /* ── the stage ── */
 .phonewrap,.deskwrap{display:flex;flex-direction:column;justify-content:space-between;height:100%}
@@ -1390,146 +1618,266 @@ const CSS = `
 .dact{margin:0 11px 13px;padding:9px;text-align:center;background:#14483A;color:#fff;
   border-radius:9px;font-size:12.8px;font-weight:700;animation:pop .45s both}
 
-/* ── body sections ── */
-.phead{padding:30px 0 6px}
-.phead h1{font-size:clamp(34px,5vw,52px);line-height:1.06;letter-spacing:-.03em;font-weight:800;color:#fff}
-.phead .kk{font-size:16.5px;color:rgba(255,255,255,.8);margin-top:14px;max-width:52ch;line-height:1.6}
+/* ── home: the rest of the street ── */
+.hs-band{background:var(--paper);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.hs-head{display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}
+.sf .hs-head h2{font-weight:800;font-size:clamp(36px,4.4vw,62px);line-height:1;letter-spacing:-.025em;text-wrap:balance}
+
+.hs-story{padding:100px 0;display:flex;flex-direction:column;gap:48px}
+.hs-steps{position:relative;list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:26px}
+.hs-steps::before{content:'';position:absolute;left:4%;right:4%;top:120px;border-top:3px dashed var(--dots)}
+.hs-step{position:relative;display:flex;flex-direction:column;gap:14px}
+.hs-time{font-family:'Fraunces',Georgia,serif;font-style:italic;font-weight:700;font-size:22px;line-height:1.3;color:var(--green)}
+.hs-pic{height:156px;background:var(--card);border:1px solid var(--line);border-radius:22px;padding:18px;
+  display:flex;align-items:center;justify-content:center;gap:14px;box-shadow:0 14px 28px -22px rgba(29,34,31,.4)}
+.hs-pic.col{flex-direction:column;align-items:stretch;gap:8px}
+.hs-me{align-self:flex-end;background:#D3EDDC;border-radius:14px 14px 4px 14px;padding:7px 12px;font-size:14px}
+.hs-them{align-self:flex-start;background:#F1ECE0;border-radius:14px 14px 14px 4px;padding:7px 12px;font-size:13px;line-height:1.35}
+.hs-pic:not(.col) .hs-them{align-self:center}
+.hs-prod{width:84px;height:100px;border-radius:13px;background:linear-gradient(135deg,#173E6B,#2C6CB0);color:#fff;padding:9px;
+  display:flex;flex-direction:column;justify-content:flex-end;font-weight:800;font-size:13px;line-height:1.1;transform:rotate(-5deg)}
+.hs-paypill{background:var(--green);color:#FFF8EC;font-weight:800;font-size:14px;border-radius:999px;padding:9px 14px;white-space:nowrap}
+.hs-new{display:flex;align-items:center;gap:7px;font-size:12.5px;font-weight:700;color:var(--green)}
+.hs-new i{width:8px;height:8px;border-radius:50%;background:#1FA36B;animation:hsBlink 1.4s ease-in-out infinite}
+.hs-mini{display:flex;justify-content:space-between;align-items:center;gap:8px;background:#fff;border:1px solid var(--line);
+  border-radius:12px;padding:10px 12px}
+.hs-mini b{font-size:14.5px}
+.hs-mini span{background:#E4F1E9;color:var(--green);font-weight:800;font-size:11.5px;border-radius:999px;padding:3px 9px;white-space:nowrap}
+.hs-step p{font-size:18px;font-weight:700;line-height:1.35}
+
+.hs-receipt{padding:110px 0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:56px;align-items:center}
+.hs-rtext{display:flex;flex-direction:column;gap:22px;align-items:flex-start}
+.sf .hs-rtext h2{font-weight:800;font-size:clamp(38px,4.6vw,66px);line-height:.98;letter-spacing:-.025em;text-wrap:balance}
+.hs-rtext .hs-sub{max-width:30ch}
+.hs-rbtns{display:flex;flex-wrap:wrap;gap:12px 24px;align-items:center}
+.hs-rwrap{display:flex;justify-content:center}
+.hs-till{width:100%;max-width:400px;transform:rotate(-2deg);filter:drop-shadow(0 30px 40px rgba(29,34,31,.22))}
+.hs-tear{height:10px}
+.hs-tear.top{background:radial-gradient(circle at 7px 0,transparent 6px,var(--card) 6.5px) 0 0/14px 10px repeat-x}
+.hs-tear.bottom{background:radial-gradient(circle at 7px 10px,transparent 6px,var(--card) 6.5px) 0 0/14px 10px repeat-x}
+.hs-paper{background:var(--card);padding:26px 30px 22px;font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;
+  font-size:13.5px;line-height:1.75;color:#232823;display:flex;flex-direction:column}
+.hs-rhead{text-align:center;display:flex;flex-direction:column;gap:2px;padding-bottom:12px}
+.hs-rhead b{font-size:20px;letter-spacing:.2em}
+.hs-rhead span,.hs-rfoot span{font-size:11.5px}
+.hs-rule{border-top:2px dashed #B9B2A3;margin:8px 0}
+.hs-row{display:flex;justify-content:space-between;gap:10px}
+.hs-row.big{font-size:16px;font-weight:700}
+.hs-row.hi{font-weight:700;background:var(--amber);margin:6px -10px 0;padding:2px 10px}
+.hs-rfoot{text-align:center;display:flex;flex-direction:column;gap:2px}
+.hs-barcode{height:42px;margin:14px 24px 6px;background:repeating-linear-gradient(90deg,#232823 0 2px,transparent 2px 4px,#232823 4px 7px,transparent 7px 9px,#232823 9px 10px,transparent 10px 13px)}
+.hs-wait{height:24px;border-radius:6px;background:linear-gradient(90deg,#EFE8DA 25%,#F8F3EA 37%,#EFE8DA 63%);
+  background-size:400% 100%;animation:hsShim 1.4s ease infinite}
+
+.hs-shops{padding:100px 0 90px;display:flex;flex-direction:column;gap:46px}
+.hs-fronts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:22px}
+.hs-front{display:flex;flex-direction:column}
+.hs-fname{background:var(--c);color:#FFF8EC;font-family:'Fraunces',Georgia,serif;font-weight:800;font-size:22px;line-height:1.2;
+  text-align:center;padding:10px 8px;border-radius:10px 10px 0 0}
+.hs-fstripes{height:20px;background:repeating-linear-gradient(90deg,var(--c) 0 20px,#FFF8EC 20px 40px)}
+.hs-fscallop{height:12px;background:repeating-linear-gradient(90deg,var(--c) 0 20px,#FFF8EC 20px 40px);
+  -webkit-mask:radial-gradient(circle at 50% 0,#000 10px,transparent 10.5px) 0 0/20px 12px repeat-x;
+  mask:radial-gradient(circle at 50% 0,#000 10px,transparent 10.5px) 0 0/20px 12px repeat-x}
+.hs-fbody{background:var(--c);padding:10px 10px 0;display:grid;grid-template-columns:1.5fr 1fr;gap:10px;height:138px}
+.hs-fbody.left{grid-template-columns:1fr 1.5fr}
+.hs-fwin{background:#DCEBE4;border-radius:6px 6px 0 0;display:flex;align-items:flex-end;justify-content:center;gap:5px;padding-bottom:10px}
+.hs-pile{display:flex;flex-direction:column;gap:3px}
+.hs-door{background:#2A2F2C;border-radius:30px 30px 0 0;position:relative}
+.hs-door i{position:absolute;top:58%;right:9px;width:6px;height:6px;border-radius:50%;background:var(--amber)}
+.hs-fbody.left .hs-door i{right:auto;left:9px}
+.hs-fstep{height:10px;background:#8C8576;border-radius:0 0 4px 4px}
+.hs-anyone{text-align:center;font-family:'Fraunces',Georgia,serif;font-style:italic;font-size:21px;line-height:1.4;color:var(--ink-2)}
+
+.hs-counter{padding:100px 0 84px;display:flex;flex-direction:column;gap:36px;align-items:flex-start}
+.sf .hs-counter h2{font-weight:800;font-size:clamp(34px,4vw,54px);line-height:1;letter-spacing:-.025em}
+.hs-qa{width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 56px}
+.hs-q{border-top:2px dotted var(--dots);padding:24px 0;display:flex;flex-direction:column;gap:8px}
+.sf .hs-q h3{font-weight:700;font-size:24px;line-height:1.25}
+.hs-q p{font-size:17px;color:var(--ink-2);line-height:1.55}
+
+.hs-shutter{background-color:var(--green);color:#FFF8EC;
+  background-image:repeating-linear-gradient(180deg,rgba(0,0,0,0) 0 26px,rgba(0,0,0,.16) 26px 28px)}
+.hs-shutin{padding:104px 0;display:flex;flex-direction:column;gap:24px;align-items:center;text-align:center}
+.sf .hs-shutter h2{color:#FFF8EC;font-weight:800;font-size:clamp(40px,5.4vw,78px);line-height:.98;letter-spacing:-.03em;
+  text-wrap:balance;max-width:16ch}
+.hs-shutter p{font-size:19px;color:rgba(255,248,236,.88)}
+.hs-shutbtns{display:flex;flex-wrap:wrap;gap:14px 26px;align-items:center;justify-content:center}
+.sf .navwrap :focus-visible,.sf .hs-shutter :focus-visible{outline-color:var(--amber)}
+
+.hs-doorway{background:var(--paper);border-bottom:1px solid var(--line)}
+.loginsec{display:grid;grid-template-columns:minmax(0,1fr) 400px;gap:52px;align-items:center;padding:84px 0}
+.sf .loginpitch h2{font-size:clamp(30px,3.6vw,46px);letter-spacing:-.025em;font-weight:800;margin:10px 0 14px;line-height:1.05}
+.loginpitch .hs-sub{font-size:17px;max-width:46ch}
+.logincard{background:var(--card);border-radius:20px;padding:26px;border:1px solid var(--line);
+  box-shadow:0 22px 60px -28px rgba(29,34,31,.35)}
+
+/* ── inner pages: their own words, the same street ── */
+.phead{padding:56px 0 6px}
+.sf .phead h1{font-size:clamp(40px,5.6vw,76px);line-height:1;letter-spacing:-.03em;font-weight:800;text-wrap:balance}
+.phead .kk{font-family:'Fraunces',Georgia,serif;font-style:italic;font-weight:500;font-size:clamp(19px,1.8vw,22px);
+  line-height:1.4;color:var(--green);margin-top:14px;max-width:52ch}
 
 .sf .card{background:transparent;border:none;padding:0!important}
-.sf .inp{width:100%;padding:11px 13px;font-size:14.5px;font-family:inherit;background:#fff;
-  border:1.5px solid var(--line);color:var(--ink);border-radius:10px;outline:none;transition:.14s}
-.sf .inp:focus{border-color:var(--green-2);box-shadow:0 0 0 3px rgba(27,94,74,.12)}
-.sf .inp::placeholder{color:var(--ink-faint)}
-.sf .btn{border:none;border-radius:10px;padding:12px 20px;font-size:14.5px;font-weight:700;
-  background:var(--green);color:#fff;cursor:pointer;transition:.16s;font-family:inherit}
+.sf .inp{width:100%;padding:12px 14px;font-size:15px;font-family:inherit;background:#fff;min-height:46px;
+  border:1.5px solid var(--line);color:var(--ink);border-radius:11px;outline:none;transition:.14s}
+.sf .inp:focus{border-color:var(--green-2);box-shadow:0 0 0 3px rgba(27,94,74,.14)}
+.sf .inp::placeholder{color:#878C86}
+.sf .btn{border:none;border-radius:12px;padding:13px 20px;font-size:15px;font-weight:800;min-height:46px;
+  background:var(--green);color:#FFF8EC;cursor:pointer;transition:.16s;font-family:inherit;box-shadow:0 4px 0 rgba(0,0,0,.22)}
 .sf .btn:hover{background:var(--green-2)}
-.sf .btn:disabled{opacity:.55;cursor:default}
+.sf .btn:active{transform:translateY(2px);box-shadow:0 2px 0 rgba(0,0,0,.22)}
+.sf .btn:disabled{opacity:.55;cursor:default;transform:none}
 
-.sec{padding:70px 0}
-.kick{font-size:12px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;color:var(--green-2)}
-.sec h2{font-size:clamp(26px,3.6vw,40px);letter-spacing:-.03em;font-weight:800;margin:12px 0 12px;line-height:1.1}
-.sec .lead{font-size:16.5px;color:var(--ink-2);max-width:58ch;line-height:1.65}
+.sec{padding:64px 0}
+.kick{font-family:'Fraunces',Georgia,serif;font-style:italic;font-weight:500;font-size:20px;line-height:1.3;color:var(--green)}
+.sf .sec h2{font-size:clamp(30px,3.8vw,48px);letter-spacing:-.025em;font-weight:800;margin:8px 0 14px;line-height:1.05}
+.sec .lead{font-size:17.5px;color:var(--ink-2);max-width:58ch;line-height:1.65}
 
-.three{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;margin-top:40px}
-.three .c{padding:26px 22px;background:#fff;border:1px solid var(--line);border-radius:16px;
-  transition:transform .22s,box-shadow .22s}
-.three .c:hover{transform:translateY(-4px);box-shadow:0 16px 38px rgba(20,72,58,.11)}
-.three .n{width:34px;height:34px;border-radius:10px;background:var(--green);color:#fff;
-  display:grid;place-items:center;font-weight:800;font-size:15px;margin-bottom:15px}
-.three h3{font-size:17.5px;font-weight:700;margin-bottom:8px;letter-spacing:-.015em}
-.three p{font-size:14.5px;color:var(--ink-2);line-height:1.6}
+.three{display:grid;grid-template-columns:repeat(3,1fr);gap:22px;margin-top:40px}
+.three .c{padding:28px 24px;background:var(--card);border:1px solid var(--line);border-radius:22px;
+  box-shadow:0 14px 28px -22px rgba(29,34,31,.4);transition:transform .22s,box-shadow .22s}
+.three .c:hover{transform:translateY(-4px);box-shadow:0 22px 40px -24px rgba(29,34,31,.45)}
+.three .n{width:38px;height:38px;border-radius:50%;background:var(--amber);color:#1D221F;display:grid;place-items:center;
+  font-family:'Fraunces',Georgia,serif;font-style:italic;font-weight:700;font-size:18px;margin-bottom:16px}
+.sf .three h3{font-size:21px;font-weight:700;margin-bottom:8px;letter-spacing:-.01em}
+.three p{font-size:15.5px;color:var(--ink-2);line-height:1.6}
 
-.inc{display:grid;grid-template-columns:1fr 1fr;gap:24px 42px;margin-top:36px}
-.inc .r h3{font-size:17px;font-weight:700;margin-bottom:7px;display:flex;gap:10px;align-items:baseline}
+.inc{display:grid;grid-template-columns:1fr 1fr;gap:0 56px;margin-top:30px}
+.inc .r{border-top:2px dotted var(--dots);padding:22px 0}
+.sf .inc .r h3{font-size:21px;font-weight:700;margin-bottom:7px;display:flex;gap:10px;align-items:baseline;line-height:1.3}
 .inc .r h3 span{color:var(--green-2)}
-.inc .r p{font-size:14.5px;color:var(--ink-2);line-height:1.6;padding-left:25px}
+.inc .r p{font-size:16px;color:var(--ink-2);line-height:1.6;padding-left:25px}
 
-.band{background:var(--green);color:#fff;padding:52px 0}
-.bandround{border-radius:24px;margin:10px 0 0;padding:56px 0;
-  background-image:radial-gradient(760px 300px at 88% 0%,rgba(240,168,48,.15),transparent 60%)}
-.band h2{font-size:clamp(23px,3.1vw,34px);font-weight:800;letter-spacing:-.028em;line-height:1.12}
-.band p{color:rgba(255,255,255,.82);font-size:16px;margin-top:12px;max-width:56ch;line-height:1.6}
-.bandgrid{display:grid;grid-template-columns:.85fr 1.15fr;gap:46px;align-items:start}
-.bkick{font-size:12px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;color:var(--amber);margin-bottom:12px}
-.bcols{display:grid;grid-template-columns:1fr 1fr;gap:28px 34px}
-.bcol h4{font-size:16px;font-weight:700;color:#fff;margin-bottom:7px}
-.bcol p{font-size:14.5px;color:rgba(255,255,255,.76);line-height:1.62;margin-top:0}
+.band{background-color:var(--green);color:#FFF8EC;padding:56px 0;
+  background-image:repeating-linear-gradient(180deg,rgba(0,0,0,0) 0 26px,rgba(0,0,0,.14) 26px 28px)}
+.sf .band h2{letter-spacing:-.025em;line-height:1.1}
+.band p{color:rgba(255,248,236,.86);font-size:16.5px;margin-top:12px;max-width:56ch;line-height:1.6}
 
 .tags{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
-.tags span{padding:9px 17px;border-radius:24px;background:rgba(255,255,255,.13);font-size:14.5px}
+.tags span{padding:10px 18px;border-radius:999px;background:rgba(255,255,255,.13);font-size:15px;font-weight:600}
 
 .vals{display:grid;grid-template-columns:1fr 1fr;gap:22px;margin-top:36px}
-.val{padding:22px;background:#fff;border:1px solid var(--line);border-radius:14px}
-.val h4{font-size:16.5px;font-weight:700;margin-bottom:7px}
-.val p{font-size:14.5px;color:var(--ink-2);line-height:1.6}
+.val{padding:24px;background:var(--card);border:1px solid var(--line);border-radius:20px}
+.sf .val h4{font-size:20px;font-weight:700;margin-bottom:7px}
+.val p{font-size:15.5px;color:var(--ink-2);line-height:1.6}
 
-.split{display:grid;grid-template-columns:1fr 1fr;gap:44px;align-items:start;margin-top:36px}
-.split p{font-size:15.5px;color:var(--ink-2);line-height:1.7;margin-bottom:14px}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:48px;align-items:start;margin-top:36px}
+.split p{font-size:16.5px;color:var(--ink-2);line-height:1.7;margin-bottom:14px}
 
-.cform{background:#fff;border:1px solid var(--line);border-radius:18px;padding:26px;
-  box-shadow:0 10px 34px rgba(20,72,58,.07)}
-.cform label{display:block;font-size:12px;font-weight:700;letter-spacing:.07em;
-  text-transform:uppercase;color:var(--ink-faint);margin:14px 0 6px}
+.cform{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:28px;
+  box-shadow:0 22px 50px -30px rgba(29,34,31,.35)}
+.cform label{display:block;font-size:12px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;
+  color:var(--ink-faint);margin:14px 0 6px}
 .cform label:first-of-type{margin-top:0}
-.cform textarea{width:100%;padding:11px 13px;font-size:14.5px;font-family:inherit;
-  border:1.5px solid var(--line);border-radius:10px;background:#fff;color:var(--ink);
-  outline:none;min-height:104px;resize:vertical}
-.cform textarea:focus{border-color:var(--green-2)}
+.cform textarea{width:100%;padding:12px 14px;font-size:15px;font-family:inherit;border:1.5px solid var(--line);
+  border-radius:11px;background:#fff;color:var(--ink);outline:none;min-height:110px;resize:vertical}
+.cform textarea:focus{border-color:var(--green-2);box-shadow:0 0 0 3px rgba(27,94,74,.14)}
 .cdetail{display:grid;gap:22px}
-.cdetail .d h4{font-size:12px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;
-  color:var(--green-2);margin-bottom:6px}
-.cdetail .d p{font-size:16px;line-height:1.6;color:var(--ink)}
+.cdetail .d h4{font-family:'Fraunces',Georgia,serif;font-style:italic;font-weight:600;font-size:19px;color:var(--green);margin-bottom:4px}
+.cdetail .d p{font-size:17px;line-height:1.6;color:var(--ink)}
 
-.loginsec{display:grid;grid-template-columns:1fr 400px;gap:52px;align-items:center;
-  padding:12px 0 74px}
-.loginpitch h2{font-size:clamp(25px,3.3vw,36px);letter-spacing:-.03em;font-weight:800;margin:11px 0 13px}
-.loginpitch p{font-size:16px;color:var(--ink-2);line-height:1.68;max-width:46ch}
-.logincard{background:#fff;border-radius:18px;padding:26px;box-shadow:0 22px 60px rgba(10,40,30,.14);
-  border:1px solid var(--line)}
-
-.close{text-align:center;padding:70px 0 78px}
-.close h2{font-size:clamp(26px,3.8vw,42px);letter-spacing:-.032em;font-weight:800;margin-bottom:13px}
-.close p{font-size:16.5px;color:var(--ink-2);max-width:48ch;margin:0 auto}
-.bigbtn{display:inline-block;margin-top:26px;background:var(--green);color:#fff;text-decoration:none;
-  padding:15px 36px;border-radius:12px;font-size:16px;font-weight:700;transition:.16s;border:none;
-  cursor:pointer;font-family:inherit}
+.close{text-align:center;padding:72px 0 84px}
+.sf .close h2{font-size:clamp(30px,4.2vw,52px);letter-spacing:-.028em;font-weight:800;margin-bottom:14px;line-height:1.05;text-wrap:balance}
+.close p{font-size:17.5px;color:var(--ink-2);max-width:48ch;margin:0 auto}
+.bigbtn{display:inline-block;margin-top:26px;background:var(--green);color:#FFF8EC;text-decoration:none;
+  padding:16px 30px;border-radius:14px;font-size:17px;font-weight:800;border:none;cursor:pointer;font-family:inherit;
+  box-shadow:0 6px 0 rgba(0,0,0,.25);transition:transform .15s,box-shadow .15s,background .15s}
 .bigbtn:hover{background:var(--green-2);transform:translateY(-2px)}
+.bigbtn.amber{background:var(--amber);color:#1D221F}
+.bigbtn.amber:hover{background:#F5B649}
+/* the same for links drawn as buttons (Continue to Meta, Email us) */
+.sf a.bigbtn{color:#FFF8EC}
+.sf a.bigbtn.amber{color:#1D221F}
 
-.sffoot{border-top:1px solid var(--line);padding:34px 0 44px;display:grid;
-  grid-template-columns:1.4fr 1fr 1fr;gap:32px;font-size:14px;color:var(--ink-2);line-height:1.7}
-.sffoot h5{font-size:11.5px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;
-  color:var(--ink-faint);margin-bottom:10px}
-.sffoot button{background:none;border:none;color:var(--ink-2);font-size:14px;cursor:pointer;
-  padding:0 0 6px;display:block;font-family:inherit}
-.sffoot button:hover{color:var(--green-2)}
-.footlogo{height:52px;width:auto;display:block;margin:0 0 14px}
-.legal{border-top:1px solid var(--line);padding:20px 0 40px;font-size:12.5px;color:var(--ink-faint);line-height:1.7}
+/* ── footer ── */
+.hs-foot{border-top:1px solid var(--line)}
+.sffoot{padding:52px 0 40px;display:grid;grid-template-columns:1.4fr 1fr 1fr;gap:32px;font-size:15px;color:var(--ink-2);line-height:1.7}
+.sffoot h5{font-size:12px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-faint);margin-bottom:10px}
+.sffoot button{background:none;border:none;color:var(--ink-2);font-size:15px;cursor:pointer;padding:4px 0;display:block;
+  font-family:inherit;text-align:left}
+.sffoot button:hover{color:var(--green)}
+.footlogo{height:48px;width:auto;display:block;margin:0 0 14px}
+.hs-trust{display:flex;align-items:center;gap:8px;margin-top:14px;font-size:13.5px;font-weight:700;line-height:1.4;color:var(--green)}
+.hs-trust i{width:7px;height:7px;border-radius:50%;background:#1FA36B;flex-shrink:0}
+.legal{border-top:1px solid var(--line);padding:20px 0 40px;font-size:13px;color:var(--ink-faint);line-height:1.7}
 
 /* ── responsive ── */
 @media (max-width:1000px){
   .stage{grid-template-columns:1fr;gap:34px;justify-items:center}
   .deskwrap{width:100%;max-width:520px}
-  .bandgrid{grid-template-columns:1fr;gap:28px}
-  .loginsec{grid-template-columns:1fr;gap:28px;padding-bottom:58px}
+  .loginsec{grid-template-columns:1fr;gap:28px}
   .logincard{max-width:430px}
+  .hs-receipt{grid-template-columns:1fr;gap:48px;padding:84px 0}
+  .hs-steps{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .hs-steps::before{display:none}
 }
 @media (max-width:900px){
   .menu{display:none}
-  .menu.open{display:flex;position:absolute;top:62px;left:16px;right:16px;flex-direction:column;
-    align-items:stretch;background:#fff;border-radius:14px;padding:10px;z-index:30;
+  .menu.open{display:flex;position:absolute;top:calc(100% + 6px);left:16px;right:16px;flex-direction:column;
+    align-items:stretch;background:var(--card);border-radius:16px;padding:10px;z-index:30;
     box-shadow:0 18px 40px rgba(10,40,30,.28)}
-  .menu.open .mlink{color:var(--ink);text-align:left}
+  .menu.open .mlink,.sf .menu.open a.mlink{color:var(--ink);text-align:left;padding:12px 14px}
   .menu.open .mlink.on{background:var(--amber-soft);color:var(--green)}
+  .menu.open .mlink.on::after{display:none}
   .menu.open .navlink{margin:6px 0 0;text-align:center}
   .burger{display:block}
-  .three,.inc,.vals,.split,.sffoot,.bcols{grid-template-columns:1fr}
+  .three,.inc,.vals,.split,.sffoot{grid-template-columns:1fr}
   .sec{padding:52px 0}
-  .hero{padding-top:24px}
+  .hs-qa{grid-template-columns:1fr}
 }
 @media (min-width:620px) and (max-width:900px){
-  .three,.inc,.vals,.sffoot,.bcols{grid-template-columns:1fr 1fr}
+  .three,.inc,.vals,.sffoot{grid-template-columns:1fr 1fr}
   .three .c:last-child:nth-child(odd),
   .inc .r:last-child:nth-child(odd){grid-column:1 / -1}
+}
+@media (max-width:640px){
+  .hs-awning{--sw:40px;--sh:20px;--stripes:30px}
+  .hs-sign{display:none}
+  .hs-shop{margin-top:24px;padding-top:0}
+  .hs-hero{padding:22px 0 56px}
+  .hs-herotext{gap:12px}
+  .hs-hero .hs-kick{font-size:17px}
+  .sf .hs-hero h1{font-size:clamp(36px,10.5vw,46px)}
+  .hs-hero .hs-sub{font-size:17px}
+  .hs-story,.hs-counter{padding:64px 0}
+  .hs-shops{padding:64px 0 58px}
+  .hs-steps{grid-template-columns:1fr}
+  .hs-receipt{padding:64px 0}
+  .hs-till{transform:rotate(-1deg);max-width:360px}
+  .hs-paper{padding:22px 20px 18px;font-size:12.5px}
+  .hs-shutin{padding:72px 0}
+  .loginsec{padding:60px 0}
+  .phead{padding:36px 0 4px}
+}
+/* short laptop screens (1366×768 and the like): a slimmer awning and
+   headline, so the Stage is on screen, and playing, as the page opens */
+@media (min-width:641px) and (max-height:820px){
+  .hs-awning{--sw:48px;--sh:24px;--stripes:32px}
+  .hs-hero{padding-top:14px}
+  .sf .hs-hero h1{font-size:clamp(38px,4.6vw,66px)}
+  .hs-shop{margin-top:22px}
 }
 @media (max-width:430px){
   .sf .w{padding:0 16px}
   .sec{padding:42px 0}
   .close{padding:48px 0 54px}
-  .phead{padding:22px 0 4px}
   .band{padding:38px 0}
-  .bandround{padding:40px 0;border-radius:18px}
-  .band>div,.awning .band>div{padding:0 18px!important}
+  .band>div{padding:0 18px!important}
   .cform,.logincard{padding:20px}
-  .tags span{font-size:13.5px;padding:8px 14px}
-  .herocta{gap:10px}
-  .bigbtn,.ghost{padding:13px 24px;font-size:15px}
+  .tags span{font-size:14px;padding:8px 14px}
+  .bigbtn{padding:14px 24px;font-size:16px}
   .phone{width:270px;height:508px}
   .dstack{padding:13px;min-height:210px}
+  .hs-shop{width:calc(100% + 16px);margin-left:-8px;margin-right:-8px}
+  .hs-window{border-width:8px;padding-left:6px;padding-right:6px;border-radius:50% 50% 14px 14px/80px 80px 14px 14px}
+  .hs-sill{margin:0 -4px}
+  .hs-btn{font-size:17px;padding:16px 22px}
+  .hs-kick{font-size:19px}
 }
 @media (max-width:360px){
   .sf .w{padding:0 13px}
-  .navmark{height:30px}
-  .three .c,.val{padding:19px 17px}
+  .navmark{height:32px}
+  .three .c,.val{padding:20px 18px}
   .phone{width:248px;height:474px;border-radius:32px}
   .bub{font-size:12px}
   .dkpis b{font-size:16px}
@@ -1538,5 +1886,7 @@ const CSS = `
   .phone{animation:none}
   .bub,.docket,.dact{animation:none!important}
   .bdot,.pulse,.dlive.on::before{animation:none}
+  .hs-sign,.hs-new i,.hs-note,.hs-wait{animation:none}
+  .hs-btn,.bigbtn,.three .c,.navlink{transition:none}
 }
 `;
