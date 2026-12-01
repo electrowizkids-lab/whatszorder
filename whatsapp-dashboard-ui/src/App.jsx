@@ -15,8 +15,8 @@ import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   Search, Send, Clock, Loader, CheckCircle2, X, Phone, LogOut,
   Plus, Trash2, ArrowUp, ArrowDown, CreditCard, Store, Receipt,
-  MessagesSquare, Tags, SlidersHorizontal, Sun, Moon, Command,
-  TrendingUp, Inbox, ChevronRight, Circle, ImagePlus, MapPin,
+  MessagesSquare, Tags, SlidersHorizontal, Sun, Moon,
+  TrendingUp, Inbox, ChevronRight, Circle, ImagePlus, MapPin, Menu,
 } from 'lucide-react';
 import { io } from 'socket.io-client';
 import Landing from './Landing';
@@ -96,7 +96,7 @@ body{background:var(--paper)}
 .shell{display:flex;min-height:100vh;min-height:100dvh}
 .rail{width:248px;flex-shrink:0;background:var(--card);border-right:1px solid var(--line);
   display:flex;flex-direction:column;padding:18px 12px;position:sticky;top:0;
-  height:100vh;height:100dvh}
+  height:100vh;height:100dvh;overflow-y:auto}
 .brand{display:flex;align-items:center;gap:9px;padding:4px 8px 18px}
 .mark{width:30px;height:30px;border-radius:9px;background:var(--ink);color:var(--card);
   display:grid;place-items:center;font-size:15px;flex-shrink:0}
@@ -116,9 +116,26 @@ body{background:var(--paper)}
   color:var(--muted);display:grid;place-items:center;cursor:pointer;transition:.12s}
 .iconbtn:hover{color:var(--ink);border-color:var(--faint)}
 .iconbtn:disabled{opacity:.35;cursor:default}
-.kbd{display:flex;align-items:center;gap:6px;padding:6px 11px;border:1px solid var(--line);
-  border-radius:9px;background:var(--card);color:var(--faint);font-size:12.5px;cursor:pointer}
+.kbd{display:flex;align-items:center;gap:7px;padding:6px 7px 6px 11px;border:1px solid var(--line);
+  border-radius:10px;background:var(--card);color:var(--faint);font-size:13px;cursor:pointer;min-height:34px}
 .kbd:hover{border-color:var(--faint);color:var(--muted)}
+.kbdkey{font-size:10.5px;padding:2px 6px;border-radius:6px;background:var(--line-soft);color:var(--muted)}
+/* the ☰ button: phones only (computers and tablets have the menu down the left) */
+.menubtn{display:none;position:relative}
+.menudot{position:absolute;top:7px;right:7px;width:8px;height:8px;border-radius:50%;background:var(--ember);
+  box-shadow:0 0 0 2px var(--card)}
+.toast{position:fixed;left:20px;bottom:20px;z-index:70;padding:14px 18px;display:flex;gap:12px;align-items:center;
+  box-shadow:var(--shadow-lg)}
+/* the ☰ menu: slides in from the right, Log out at the bottom */
+.drawer .mnav{width:min(340px,88vw);background:var(--card);padding:16px 14px calc(14px + env(safe-area-inset-bottom));
+  overflow-y:auto}
+.mnav-head{display:flex;align-items:center;gap:11px;padding:2px 2px 15px;border-bottom:1px solid var(--line)}
+.mnav-biz{font-size:12.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px}
+.mnav-list{display:grid;gap:2px;padding:12px 0}
+.mnav .navbtn{padding:11px 12px;font-size:15px;min-height:46px}
+.mnav-foot{margin-top:auto;display:grid;gap:12px;padding-top:14px;border-top:1px solid var(--line)}
+.mnav-live{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--muted);padding:0 4px}
+.mnav .mnav-out{color:var(--ember);font-weight:600}
 
 .kpis{display:grid;grid-template-columns:1.5fr 1fr 1fr 1fr;gap:12px;margin-bottom:22px}
 .kpi{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px}
@@ -143,6 +160,7 @@ body{background:var(--paper)}
 .tear::before{left:-20px}.tear::after{right:-20px}
 .lines{padding:11px 18px 0;font-size:13.5px}
 .lines .row{display:flex;justify-content:space-between;gap:12px;padding:3px 0;color:var(--muted);overflow-wrap:anywhere}
+.lines .row>span:last-child,.total>span:last-child{white-space:nowrap;flex-shrink:0}
 .total{display:flex;justify-content:space-between;padding:10px 18px 0;margin-top:8px;
   border-top:1px solid var(--line-soft);font-weight:700;font-size:15px}
 .dfoot{padding:13px 18px 15px;display:flex;align-items:center;gap:9px;flex-wrap:wrap}
@@ -156,7 +174,7 @@ body{background:var(--paper)}
   color:var(--muted);cursor:pointer;white-space:nowrap;transition:.12s}
 .chip:hover{border-color:var(--faint)}
 .chip.on{background:var(--ink);color:var(--card);border-color:var(--ink)}
-.inp{width:100%;padding:11px 13px;font-size:14.5px;font-family:inherit;border:1px solid var(--line);
+.inp{width:100%;min-width:0;padding:11px 13px;font-size:14.5px;font-family:inherit;border:1px solid var(--line);
   border-radius:10px;background:var(--card);color:var(--ink);outline:none;transition:border-color .12s}
 .inp:focus{border-color:var(--indigo)}
 .inp::placeholder{color:var(--faint)}
@@ -192,15 +210,18 @@ body{background:var(--paper)}
 .pcard{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;
   transition:box-shadow .16s,border-color .16s}
 .pcard:hover{box-shadow:var(--shadow)}
-.prow{display:flex;align-items:center;gap:14px;padding:14px 16px}
+.prow{display:flex;align-items:center;gap:14px;padding:14px 16px;flex-wrap:wrap;row-gap:10px}
+/* The name keeps at least 200px (less on a small phone); when the buttons
+   don't fit beside it, they move to their own line instead of squeezing it. */
+.pinfo{flex:1 1 min(200px, calc(100% - 140px));min-width:0}
 .pthumb{width:64px;height:64px;border-radius:12px;object-fit:cover;flex-shrink:0;background:var(--line-soft)}
 .pthumb.ph{display:grid;place-items:center;color:var(--faint);border:1px dashed var(--line)}
-.pname{font-size:16px;font-weight:700;letter-spacing:-.01em;line-height:1.25}
-.pprice{font-size:15px;font-weight:700;margin-top:3px}
+.pname{font-size:16px;font-weight:700;letter-spacing:-.01em;line-height:1.25;overflow-wrap:anywhere}
+.pprice{font-size:15px;font-weight:700;margin-top:3px;white-space:nowrap}
 .pmeta{font-size:12.5px;color:var(--faint)}
-.pacts{display:flex;align-items:center;gap:7px;margin-left:auto;flex-shrink:0}
-@media (max-width:760px){ .prow{flex-wrap:wrap;row-gap:10px} }
-.vrow{display:flex;align-items:center;gap:12px;padding:10px 16px 10px 34px;border-top:1px solid var(--line-soft);
+.pacts{display:flex;align-items:center;gap:7px;margin-left:auto;flex-wrap:wrap;justify-content:flex-end}
+.vrow .pinfo{flex:1 1 min(160px, calc(100% - 110px))}
+.vrow{display:flex;align-items:center;gap:12px;padding:10px 16px 10px 34px;border-top:1px solid var(--line-soft);flex-wrap:wrap;row-gap:8px;
   position:relative}
 .vrow::before{content:'';position:absolute;left:20px;top:0;bottom:0;width:2px;background:var(--line)}
 .badge-grp{font-size:10px;font-weight:800;letter-spacing:.07em;padding:3px 8px;border-radius:20px;
@@ -230,12 +251,20 @@ body{background:var(--paper)}
 .theme-dark .warow small{color:#8696A0}
 .pvnote{font-size:11.5px;color:var(--faint);padding:11px 14px;border-top:1px solid var(--line);line-height:1.5}
 
-@media (max-width:1080px){ .studio{grid-template-columns:1fr} .wapv{position:static;max-width:400px} }
+@media (max-width:1180px){ .studio{grid-template-columns:1fr} .wapv{position:static;max-width:400px} }
+@media (max-height:520px) and (min-width:761px){ .rail{padding:10px 10px} .brand{padding-bottom:8px} .rail .navbtn{padding:6px 11px} }
+/* long words (setting names such as BILLING_STRIPE_WEBHOOK_SECRET) break instead of spilling */
+.yb-hint{overflow-wrap:anywhere}
+.convo-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 .tabbar{display:none}
 @media (max-width:980px){ .kpis{grid-template-columns:1fr 1fr} .dockets{grid-template-columns:1fr} }
 @media (max-width:760px){
   .rail{display:none}
+  .kbd,.deskonly{display:none}
+  .menubtn{display:grid;width:42px;height:42px}
+  .toptitle{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .toast{left:12px;right:12px;bottom:calc(74px + env(safe-area-inset-bottom))}
   .page{padding:16px 14px 96px}
   .topbar{padding:12px 14px}
   .kpi.hero .val{font-size:32px}
@@ -258,6 +287,7 @@ body{background:var(--paper)}
   .kpi.hero .val{font-size:28px}
   .dhead,.lines,.total,.dfoot{padding-left:13px;padding-right:13px}
   .tabbtn{font-size:9.5px}
+  .convo-chev{display:none}
   .chip{padding:5px 10px;font-size:12px}
 }
 `;
@@ -365,8 +395,9 @@ export default function App() {
 
   const onLogin = (tok, m) => {
     store.set('wz_token', tok); store.set('wz_merchant', JSON.stringify(m));
-    // leave #login / #connected / #signup behind, so logging out lands on the home page
-    try { if (window.location.hash) window.history.replaceState(null, '', window.location.pathname + window.location.search); } catch {}
+    // leave /login, /connected or /signup behind: the dashboard lives at yanvio.com/,
+    // and logging out lands on the home page
+    try { window.history.replaceState(null, '', '/' + window.location.search); } catch {}
     setToken(tok); setMerchant(m);
   };
   const onLogout = useCallback(() => {
@@ -1650,6 +1681,18 @@ function Dashboard({ token, merchant, onLogout }) {
   const [dark, setDark] = useTheme();
   const [view, setView] = useState('orders');
   const [cmd, setCmd] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);   // the ☰ menu on phones
+  const menuBtn = useRef(null);
+  const closeMenu = useCallback(() => { setMenuOpen(false); menuBtn.current?.focus(); }, []);
+  const goTo = (v) => { setView(v); setMenuOpen(false); };
+  // Ctrl K on Windows, ⌘K on a Mac, for the "Jump to…" box
+  const isMac = useMemo(() => { try { return /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent); } catch { return false; } }, []);
+
+  // The dashboard lives at yanvio.com/. A logged-in shop that opens yanvio.com/pricing
+  // sees its dashboard, so the address is tidied to match (a #billing from Stripe stays).
+  useEffect(() => {
+    try { if (window.location.pathname !== '/') window.history.replaceState(null, '', '/' + window.location.search + window.location.hash); } catch {}
+  }, []);
 
   const [convos, setConvos] = useState([]);
   const [orders, setOrders] = useState([]);
@@ -1772,7 +1815,7 @@ function Dashboard({ token, merchant, onLogout }) {
   useEffect(() => {
     const h = (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setCmd(c => !c); }
-      if (e.key === 'Escape') setCmd(false);
+      if (e.key === 'Escape') { setCmd(false); setMenuOpen(false); }
     };
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
@@ -1973,11 +2016,20 @@ function Dashboard({ token, merchant, onLogout }) {
 
       <div className="main">
         <header className="topbar">
-          <div className="dsp" style={{ fontSize: 17 }}>{nav.find(n => n.id === view)?.label}</div>
-          <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center' }}>
-            <button className="kbd" onClick={() => setCmd(true)}><Command size={13} /><span className="mono">K</span></button>
-            <button className="iconbtn" onClick={() => setDark(!dark)} title="Switch theme">
+          <div className="dsp toptitle" style={{ fontSize: 17 }}>{nav.find(n => n.id === view)?.label}</div>
+          <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center', flexShrink: 0 }}>
+            {/* computers: a search box for every page and action (Ctrl K / ⌘K) */}
+            <button className="kbd" onClick={() => setCmd(true)} title={`Jump to a page or action (${isMac ? '⌘K' : 'Ctrl K'})`}>
+              <Search size={14} /><span>Jump to…</span><span className="mono kbdkey">{isMac ? '⌘K' : 'Ctrl K'}</span>
+            </button>
+            <button className="iconbtn deskonly" onClick={() => setDark(!dark)} title="Switch theme" aria-label="Switch theme">
               {dark ? <Sun size={16} /> : <Moon size={16} />}
+            </button>
+            {/* phones: the menu, with every page and Log out */}
+            <button ref={menuBtn} className="iconbtn menubtn" onClick={() => setMenuOpen(true)}
+              aria-label="Open the menu" aria-expanded={menuOpen} aria-controls="yv-menu">
+              <Menu size={21} />
+              {queue > 0 && <span className="menudot" aria-hidden="true" />}
             </button>
           </div>
         </header>
@@ -2088,16 +2140,16 @@ function Dashboard({ token, merchant, onLogout }) {
                       </div>
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                          <b style={{ fontSize: 14.5 }}>{c.name || 'Unknown'}</b>
-                          <span className="mono" style={{ marginLeft: 'auto', fontSize: 11.5, color: 'var(--faint)' }}>{ago(c.latest_time)}</span>
+                          <b className="convo-name" style={{ fontSize: 14.5 }}>{c.name || 'Unknown'}</b>
+                          <span className="mono" style={{ marginLeft: 'auto', fontSize: 11.5, color: 'var(--faint)', whiteSpace: 'nowrap', flexShrink: 0 }}>{ago(c.latest_time)}</span>
                         </div>
                         <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {c.latest_message || 'No messages yet'}
                         </div>
                       </div>
                       <button className="tag" onClick={(e) => triage(c.id, c.status, e)}
-                        style={{ background: t.bg, color: t.c, border: 'none', cursor: 'pointer' }}>{t.label}</button>
-                      <ChevronRight size={16} color="var(--faint)" />
+                        style={{ background: t.bg, color: t.c, border: 'none', cursor: 'pointer', flexShrink: 0 }}>{t.label}</button>
+                      <ChevronRight className="convo-chev" size={16} color="var(--faint)" style={{ flexShrink: 0 }} />
                     </div>
                   );
                 })}
@@ -2174,7 +2226,7 @@ function Dashboard({ token, merchant, onLogout }) {
                               <button className="iconbtn" style={{ width: 24, height: 19, border: 'none' }} onClick={() => move(tops, ti, 1)} disabled={ti === tops.length - 1}><ArrowDown size={13} /></button>
                             </div>
                             <Thumb p={p} s={64} />
-                            <div style={{ minWidth: 0 }}>
+                            <div className="pinfo">
                               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                                 <span className="pname dsp">{p.name}</span>
                                 {ks.length > 0 && <span className="badge-grp">{ks.length} OPTIONS</span>}
@@ -2213,8 +2265,8 @@ function Dashboard({ token, merchant, onLogout }) {
                                 <button className="iconbtn" style={{ width: 21, height: 16, border: 'none' }} onClick={() => move(ks, ki, 1)} disabled={ki === ks.length - 1}><ArrowDown size={11} /></button>
                               </div>
                               <Thumb p={k} s={40} />
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 14, fontWeight: 600 }}>{k.name}</div>
+                              <div className="pinfo">
+                                <div style={{ fontSize: 14, fontWeight: 600, overflowWrap: 'anywhere' }}>{k.name}</div>
                                 <div className="mono" style={{ fontSize: 12.5, color: 'var(--muted)' }}>{gbp(k.price)} · {k.unit}</div>
                               </div>
                               <div className="pacts">
@@ -2329,10 +2381,20 @@ function Dashboard({ token, merchant, onLogout }) {
 
               <div className="card lift" style={{ padding: 20, animationDelay: '.1s' }}>
                 <div className="dsp" style={{ fontSize: 16 }}>Appearance</div>
-                <div style={{ display: 'flex', gap: 9, marginTop: 13 }}>
+                <div style={{ display: 'flex', gap: 9, marginTop: 13, flexWrap: 'wrap' }}>
                   <button className={`chip${!dark ? ' on' : ''}`} onClick={() => setDark(false)}><Sun size={14} />Light</button>
                   <button className={`chip${dark ? ' on' : ''}`} onClick={() => setDark(true)}><Moon size={14} />Dark</button>
                 </div>
+              </div>
+
+              <div className="card lift" style={{ padding: 20, animationDelay: '.15s' }}>
+                <div className="dsp" style={{ fontSize: 16 }}>Your account</div>
+                <p style={{ fontSize: 13.5, color: 'var(--muted)', margin: '7px 0 14px', lineHeight: 1.55 }}>
+                  {me?.merchant?.login_phone
+                    ? <>You log in with <b className="mono" style={{ color: 'var(--ink)' }}>+{me.merchant.login_phone}</b>, by a code sent to WhatsApp.</>
+                    : <>You log in with your WhatsApp number, by a code sent to WhatsApp.</>}
+                </p>
+                <button className="chip" onClick={onLogout}><LogOut size={14} />Log out</button>
               </div>
             </div>
           )}
@@ -2353,9 +2415,46 @@ function Dashboard({ token, merchant, onLogout }) {
         ))}
       </nav>
 
+      {/* the ☰ menu on phones: every page, the theme, and Log out */}
+      {menuOpen && (
+        <div className="drawer" onClick={closeMenu}>
+          <div className="scrim" />
+          <nav id="yv-menu" className="pane mnav" role="dialog" aria-modal="true" aria-label="Menu" onClick={e => e.stopPropagation()}>
+            <div className="mnav-head">
+              <Mark size={32} radius={9} />
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div className="dsp" style={{ fontSize: 16, lineHeight: 1.15 }}>Yanvio</div>
+                <div className="mnav-biz">{biz}</div>
+              </div>
+              <button className="iconbtn" onClick={closeMenu} aria-label="Close the menu" autoFocus><X size={18} /></button>
+            </div>
+            <div className="mnav-list">
+              {nav.map(n => (
+                <button key={n.id} className={`navbtn${view === n.id ? ' on' : ''}`} onClick={() => goTo(n.id)}
+                  aria-current={view === n.id ? 'page' : undefined}>
+                  <n.icon size={18} />{n.label}
+                  {n.id === 'orders' && queue > 0 && <span className="navcount mono">{queue}</span>}
+                </button>
+              ))}
+            </div>
+            <div className="mnav-foot">
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button className={`chip${!dark ? ' on' : ''}`} onClick={() => setDark(false)}><Sun size={14} />Light</button>
+                <button className={`chip${dark ? ' on' : ''}`} onClick={() => setDark(true)}><Moon size={14} />Dark</button>
+              </div>
+              <div className="mnav-live">
+                <span style={{ width: 7, height: 7, borderRadius: '50%', background: offline ? 'var(--ember)' : 'var(--moss)' }} />
+                {offline ? 'Reconnecting…' : 'Live'}
+              </div>
+              <button className="navbtn mnav-out" onClick={onLogout}><LogOut size={18} />Log out</button>
+            </div>
+          </nav>
+        </div>
+      )}
+
       {/* toast */}
       {toast && (
-        <div className="card pop" style={{ position: 'fixed', left: 20, bottom: 20, zIndex: 70, padding: '14px 18px', display: 'flex', gap: 12, alignItems: 'center', boxShadow: 'var(--shadow-lg)' }}>
+        <div className="card pop toast">
           <div style={{ width: 34, height: 34, borderRadius: 10, background: toast.kind === 'paid' ? 'var(--moss-soft)' : 'var(--indigo-soft)', color: toast.kind === 'paid' ? 'var(--moss)' : 'var(--indigo)', display: 'grid', placeItems: 'center' }}>
             {toast.kind === 'paid' ? <CheckCircle2 size={17} /> : <Receipt size={17} />}
           </div>

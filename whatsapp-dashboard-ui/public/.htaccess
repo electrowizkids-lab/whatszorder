@@ -1,0 +1,12 @@
+# Yanvio website: every page has its own address (yanvio.com/about,
+# yanvio.com/pricing, yanvio.com/login …). The website is one app, so any
+# address that isn't a real file is answered with index.html, and the app
+# shows the right page. Real files (pictures, scripts) are served as usual.
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteBase /
+  RewriteRule ^index\.html$ - [L]
+  RewriteCond %{REQUEST_FILENAME} !-f
+  RewriteCond %{REQUEST_FILENAME} !-d
+  RewriteRule . /index.html [L]
+</IfModule>

@@ -10,7 +10,7 @@ const pounds = (p) => { const n = (Number(p) || 0) / 100; return '£' + (Number.
 const withVat = (p, vat) => '£' + ((Number(p) || 0) * (1 + (Number(vat) || 0) / 100) / 100).toFixed(2);
 
 const CSS = `
-.sf .pr-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:22px;margin-top:38px;align-items:stretch}
+.sf .pr-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:22px;margin-top:38px;align-items:stretch}
 .sf .pr-card{background:#fff;border:1px solid var(--line);border-radius:20px;padding:28px 26px;display:flex;flex-direction:column;gap:18px;
   box-shadow:0 18px 44px rgba(20,72,58,.08)}
 .sf .pr-card.one{max-width:560px}

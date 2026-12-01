@@ -30,6 +30,43 @@ const SITE_NAV = [
   ['clients', 'Clients'], ['contact', 'Contact'],
 ];
 
+/* ═══════════════════════════════════════════════════════════
+   ADDRESSES — every page has its own: yanvio.com/about,
+   yanvio.com/pricing, yanvio.com/login …
+   Old links with a # (yanvio.com/#signup, and #connected that Meta
+   sends people back to) still work: they open the page and the
+   address is tidied to the new form. public/.htaccess makes IONOS
+   serve the site for these addresses when they're typed in.
+   ═══════════════════════════════════════════════════════════ */
+const PAGES = ['about', 'services', 'pricing', 'clients', 'contact', 'privacy', 'terms',
+  'signup', 'login', 'connected', 'connect-failed'];
+const pathFor = (p) => (p === 'home' ? '/' : '/' + p);
+function pageFromUrl() {
+  const { pathname, hash } = window.location;
+  const h = hash.replace(/^#/, '').toLowerCase();
+  if (PAGES.includes(h)) return { page: h, tidy: true };
+  const p = pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
+  if (!p || p === 'index.html') return { page: 'home', tidy: p !== '' };
+  if (PAGES.includes(p)) return { page: p, tidy: pathname !== '/' + p };
+  return { page: 'home', tidy: true };          // an address we don't have: the home page
+}
+// A real link (open in a new tab works, search engines follow it) that
+// changes page without reloading.
+function PageLink({ to, go, children, ...rest }) {
+  return (
+    <a href={pathFor(to)} {...rest} onClick={(e) => {
+      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault(); go(to);
+    }}>{children}</a>
+  );
+}
+const MenuIcon = ({ open }) => (
+  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2"
+    strokeLinecap="round" aria-hidden="true">
+    {open ? <path d="M6 6l12 12M18 6L6 18" /> : <path d="M4 7h16M4 12h16M4 17h16" />}
+  </svg>
+);
+
 const PRODUCTS = [
   ['Yanvio ChatFlow', 'Run your WhatsApp Business on autopilot — automate customer support, marketing, and sales.'],
   ['Yanvio Connect', 'Create automated workflows and seamlessly transfer data between applications.'],
@@ -589,7 +626,7 @@ function HomeShutter({ go }) {
   );
 }
 
-function HomePage({ go, price, onLogin }) {
+function HomePage({ go, price }) {
   return (
     <>
       <div className="w"><HomeHero go={go} price={price} /></div>
@@ -598,26 +635,30 @@ function HomePage({ go, price, onLogin }) {
       <HomeShops />
       <div className="w"><HomeCounter go={go} price={price} /></div>
       <HomeShutter go={go} />
-
-      {/* the way in for shops that are already with us (the nav's Log in lands here) */}
-      <section className="hs-doorway">
-        <div className="w">
-          <div className="loginsec">
-            <Reveal className="loginpitch">
-              <p className="hs-kick">Already with us?</p>
-              <h2 className="dsp">Your orders are waiting</h2>
-              <p className="hs-sub">
-                Sign in with the WhatsApp number you registered. We'll text you a six-digit code —
-                no password to forget, nothing to reset at six in the morning.
-              </p>
-            </Reveal>
-            <Reveal delay={120}>
-              <div className="logincard"><LoginCard onLogin={onLogin} /></div>
-            </Reveal>
-          </div>
-        </div>
-      </section>
     </>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════
+   LOG IN — its own page (yanvio.com/login), the box at the top.
+   "Log in" sits in the top bar of every page, phones included.
+   ═══════════════════════════════════════════════════════════ */
+function LoginPage({ go, onLogin }) {
+  return (
+    <section className="hs-loginpage">
+      <div className="logincard"><LoginCard onLogin={onLogin} /></div>
+      <div className="hs-loginside">
+        <p className="hs-sub">
+          Sign in with the WhatsApp number you registered. We'll text you a six-digit code —
+          no password to forget, nothing to reset at six in the morning.
+        </p>
+        <div className="hs-newhere">
+          <b className="dsp">New to Yanvio?</b>
+          <span>Open your WhatsApp shop in about ten minutes.</span>
+          <PageLink to="signup" go={go} className="hs-link">Open your shop</PageLink>
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -1242,7 +1283,7 @@ function LoginCard({ onLogin }) {
           <label style={{ fontSize: 11.5, fontWeight: 700, letterSpacing: '.07em', textTransform: 'uppercase', color: 'var(--ink-faint)' }}>
             WhatsApp number
           </label>
-          <input className="inp mono" style={{ marginTop: 7 }} value={phone} inputMode="tel"
+          <input className="inp mono" style={{ marginTop: 7 }} value={phone} inputMode="tel" autoComplete="tel" aria-label="WhatsApp number"
             onChange={e => setPhone(e.target.value)} onKeyDown={e => e.key === 'Enter' && !busy && request()}
             placeholder="44 7700 900123" />
           {err && <Err text={err} />}
@@ -1256,7 +1297,7 @@ function LoginCard({ onLogin }) {
           <p style={{ fontSize: 13.5, color: 'var(--ink-faint)', margin: '6px 0 18px', lineHeight: 1.5 }}>
             Sent to <b className="mono">+{clean}</b> on WhatsApp.
           </p>
-          <input className="inp mono" autoFocus inputMode="numeric" value={code}
+          <input className="inp mono" autoFocus inputMode="numeric" autoComplete="one-time-code" aria-label="6-digit code" value={code}
             style={{ fontSize: 23, letterSpacing: 10, textAlign: 'center' }}
             onChange={e => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
             onKeyDown={e => e.key === 'Enter' && !busy && verify()} placeholder="······" />
@@ -1288,9 +1329,10 @@ const TITLES = {
   about: 'About us', services: 'Our services', pricing: 'Pricing', clients: 'Our clients',
   contact: 'Contact us', privacy: 'Privacy Policy', terms: 'Terms of Service',
   connected: "You're connected", 'connect-failed': "That didn't finish",
-  signup: 'Connect your WhatsApp',
+  signup: 'Connect your WhatsApp', login: 'Welcome back',
 };
 const SUBS = {
+  login: 'Your orders are waiting',
   about: 'Behind the scenes at Yanvio',
   services: 'Just say the word — we can automate it',
   pricing: 'One simple price for everything your shop needs',
@@ -1302,22 +1344,26 @@ const SUBS = {
   'connect-failed': 'Nothing was changed on your WhatsApp account',
   signup: 'About ten minutes, and nothing on your phone changes',
 };
-const DEEP = ['privacy', 'terms', 'connected', 'connect-failed', 'signup', 'pricing'];
-
 export default function Landing({ onLogin }) {
-  const [page, setPage] = useState('home');
+  const [page, setPage] = useState(() => pageFromUrl().page);
   const [menu, setMenu] = useState(false);
   const [stuck, setStuck] = useState(false);
   const price = usePlans();
+  const navRef = useRef(null);
 
+  // The address decides the page: on load, Back and Forward, or a #link typed in.
   useEffect(() => {
-    const fromHash = () => {
-      const h = (window.location.hash || '').replace('#', '');
-      if (DEEP.includes(h)) setPage(h);
+    const sync = (e) => {
+      const r = pageFromUrl();
+      if (r.tidy) { try { window.history.replaceState(null, '', pathFor(r.page) + window.location.search); } catch { /* keep the old address */ } }
+      setPage(r.page);
+      setMenu(false);
+      if (e) window.scrollTo(0, 0);
     };
-    fromHash();
-    window.addEventListener('hashchange', fromHash);
-    return () => window.removeEventListener('hashchange', fromHash);
+    sync();
+    window.addEventListener('popstate', sync);
+    window.addEventListener('hashchange', sync);
+    return () => { window.removeEventListener('popstate', sync); window.removeEventListener('hashchange', sync); };
   }, []);
 
   useEffect(() => {
@@ -1326,13 +1372,30 @@ export default function Landing({ onLogin }) {
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
 
+  // The phone menu closes on Escape, or a tap anywhere outside it.
+  useEffect(() => {
+    if (!menu) return undefined;
+    const key = (e) => { if (e.key === 'Escape') setMenu(false); };
+    const tap = (e) => { if (navRef.current && !navRef.current.contains(e.target)) setMenu(false); };
+    window.addEventListener('keydown', key);
+    document.addEventListener('pointerdown', tap);
+    return () => { window.removeEventListener('keydown', key); document.removeEventListener('pointerdown', tap); };
+  }, [menu]);
+
   // The browser tab says which page this is; the dashboard takes over after login.
   useEffect(() => {
-    document.title = page === 'home' ? 'Yanvio · Your shop, open on WhatsApp' : `${TITLES[page] || 'Yanvio'} · Yanvio`;
+    document.title = page === 'home' ? 'Yanvio · Your shop, open on WhatsApp'
+      : page === 'login' ? 'Log in · Yanvio' : `${TITLES[page] || 'Yanvio'} · Yanvio`;
   }, [page]);
   useEffect(() => () => { document.title = 'Yanvio'; }, []);
 
-  const go = (p) => { setPage(p); setMenu(false); window.scrollTo({ top: 0, behavior: 'smooth' }); };
+  const go = (p) => {
+    if (window.location.pathname !== pathFor(p) || window.location.hash) {
+      try { window.history.pushState(null, '', pathFor(p)); } catch { /* the page still changes */ }
+    }
+    setPage(p); setMenu(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
   const home = page === 'home';
 
   return (
@@ -1342,18 +1405,22 @@ export default function Landing({ onLogin }) {
       {/* the fascia: stays at the top as you scroll */}
       <div className={`navwrap${stuck ? ' stuck' : ''}`}>
         <div className="w">
-          <nav className="sfnav">
-            <button className="sflogo" onClick={() => go('home')} aria-label="Yanvio home">
+          <nav className="sfnav" ref={navRef} aria-label="Main">
+            <PageLink to="home" go={go} className="sflogo" aria-label="Yanvio home">
               <img src="/yanvio-mark.png" alt="Yanvio" className="navmark" />
-            </button>
-            <button className="burger" onClick={() => setMenu(m => !m)} aria-expanded={menu}
-              aria-label={menu ? 'Close the menu' : 'Open the menu'}>{menu ? '✕' : '☰'}</button>
-            <div className={`menu${menu ? ' open' : ''}`}>
+            </PageLink>
+            {/* on phones, Log in stays in the bar next to the menu button */}
+            <PageLink to="login" go={go} className={`mlink hs-login-bar${page === 'login' ? ' on' : ''}`}>Log in</PageLink>
+            <button className="burger" onClick={() => setMenu(m => !m)} aria-expanded={menu} aria-controls="site-menu"
+              aria-label={menu ? 'Close the menu' : 'Open the menu'}><MenuIcon open={menu} /></button>
+            <div id="site-menu" className={`menu${menu ? ' open' : ''}`}>
               {SITE_NAV.map(([id, label]) => (
-                <button key={id} className={`mlink${page === id ? ' on' : ''}`} onClick={() => go(id)}>{label}</button>
+                <PageLink key={id} to={id} go={go} className={`mlink${page === id ? ' on' : ''}`}
+                  aria-current={page === id ? 'page' : undefined}>{label}</PageLink>
               ))}
-              <a href="#login" className="mlink" onClick={() => { setMenu(false); setPage('home'); }}>Log in</a>
-              <button className="navlink" onClick={() => go('signup')}>Open your shop</button>
+              <PageLink to="login" go={go} className={`mlink hs-login-menu${page === 'login' ? ' on' : ''}`}
+                aria-current={page === 'login' ? 'page' : undefined}>Log in</PageLink>
+              <PageLink to="signup" go={go} className="navlink">Open your shop</PageLink>
             </div>
           </nav>
         </div>
@@ -1365,7 +1432,7 @@ export default function Landing({ onLogin }) {
         <div className="hs-scallops" />
       </div>
 
-      {home ? <HomePage go={go} price={price} onLogin={onLogin} /> : (
+      {home ? <HomePage go={go} price={price} /> : (
         <div className="w">
           <header className="phead">
             <h1 className="dsp">{TITLES[page]}</h1>
@@ -1380,6 +1447,7 @@ export default function Landing({ onLogin }) {
           {page === 'connected' && <ConnectedPage go={go} onLogin={onLogin} />}
           {page === 'connect-failed' && <ConnectFailedPage go={go} />}
           {page === 'signup' && <SignupPage go={go} onLogin={onLogin} />}
+          {page === 'login' && <LoginPage go={go} onLogin={onLogin} />}
         </div>
       )}
 
@@ -1394,9 +1462,10 @@ export default function Landing({ onLogin }) {
             <div>
               <h5>Quick links</h5>
               {SITE_NAV.slice(1).map(([id, label]) => (
-                <button key={id} onClick={() => go(id)}>{label}</button>
+                <PageLink key={id} to={id} go={go}>{label}</PageLink>
               ))}
-              <button onClick={() => go('privacy')}>Privacy Policy</button>
+              <PageLink to="privacy" go={go}>Privacy Policy</PageLink>
+              <PageLink to="login" go={go}>Log in</PageLink>
             </div>
             <div>
               <h5>Get in touch</h5>
@@ -1456,7 +1525,9 @@ const CSS = `
 .navlink{padding:11px 18px;border-radius:12px;font-weight:800;font-size:15px;min-height:44px;
   background:var(--amber);color:#1D221F;margin-left:10px;transition:.16s;border:none;cursor:pointer;font-family:inherit}
 .navlink:hover{background:#F5B649;transform:translateY(-1px)}
-.burger{display:none;margin-left:auto;background:rgba(255,255,255,.14);border:none;color:#fff;
+.sf a.navlink{color:#1D221F;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
+.hs-login-bar{display:none}
+.burger{display:none;margin-left:6px;background:rgba(255,255,255,.14);border:none;color:#fff;place-items:center;
   width:44px;height:44px;border-radius:10px;cursor:pointer;font-size:18px}
 
 /* ── the awning: green and cream stripes, scalloped edge ── */
@@ -1704,10 +1775,13 @@ const CSS = `
 .hs-shutbtns{display:flex;flex-wrap:wrap;gap:14px 26px;align-items:center;justify-content:center}
 .sf .navwrap :focus-visible,.sf .hs-shutter :focus-visible{outline-color:var(--amber)}
 
-.hs-doorway{background:var(--paper);border-bottom:1px solid var(--line)}
-.loginsec{display:grid;grid-template-columns:minmax(0,1fr) 400px;gap:52px;align-items:center;padding:84px 0}
-.sf .loginpitch h2{font-size:clamp(30px,3.6vw,46px);letter-spacing:-.025em;font-weight:800;margin:10px 0 14px;line-height:1.05}
-.loginpitch .hs-sub{font-size:17px;max-width:46ch}
+/* ── log in: its own page ── */
+.hs-loginpage{display:grid;grid-template-columns:minmax(0,430px) minmax(0,1fr);gap:48px;align-items:start;padding:30px 0 88px}
+.hs-loginside{display:flex;flex-direction:column;gap:24px;padding-top:6px}
+.hs-loginside .hs-sub{font-size:17px;max-width:44ch}
+.hs-newhere{display:flex;flex-direction:column;gap:4px;align-items:flex-start;border-top:2px dotted var(--dots);padding-top:20px;max-width:44ch}
+.sf .hs-newhere b{font-size:21px;font-weight:700}
+.hs-newhere span{font-size:16px;color:var(--ink-2);line-height:1.5}
 .logincard{background:var(--card);border-radius:20px;padding:26px;border:1px solid var(--line);
   box-shadow:0 22px 60px -28px rgba(29,34,31,.35)}
 
@@ -1796,6 +1870,8 @@ const CSS = `
 .sffoot button{background:none;border:none;color:var(--ink-2);font-size:15px;cursor:pointer;padding:4px 0;display:block;
   font-family:inherit;text-align:left}
 .sffoot button:hover{color:var(--green)}
+.sf .sffoot a{display:block;color:var(--ink-2);text-decoration:none;padding:4px 0}
+.sf .sffoot a:hover{color:var(--green)}
 .footlogo{height:48px;width:auto;display:block;margin:0 0 14px}
 .hs-trust{display:flex;align-items:center;gap:8px;margin-top:14px;font-size:13.5px;font-weight:700;line-height:1.4;color:var(--green)}
 .hs-trust i{width:7px;height:7px;border-radius:50%;background:#1FA36B;flex-shrink:0}
@@ -1805,7 +1881,6 @@ const CSS = `
 @media (max-width:1000px){
   .stage{grid-template-columns:1fr;gap:34px;justify-items:center}
   .deskwrap{width:100%;max-width:520px}
-  .loginsec{grid-template-columns:1fr;gap:28px}
   .logincard{max-width:430px}
   .hs-receipt{grid-template-columns:1fr;gap:48px;padding:84px 0}
   .hs-steps{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -1820,7 +1895,10 @@ const CSS = `
   .menu.open .mlink.on{background:var(--amber-soft);color:var(--green)}
   .menu.open .mlink.on::after{display:none}
   .menu.open .navlink{margin:6px 0 0;text-align:center}
-  .burger{display:block}
+  .menu.open .hs-login-menu{display:none}
+  .hs-login-bar{display:inline-flex;align-items:center;margin-left:auto;min-height:44px}
+  .burger{display:grid}
+  .hs-loginpage{grid-template-columns:1fr;gap:30px;padding:22px 0 64px}
   .three,.inc,.vals,.split,.sffoot{grid-template-columns:1fr}
   .sec{padding:52px 0}
   .hs-qa{grid-template-columns:1fr}
@@ -1846,7 +1924,6 @@ const CSS = `
   .hs-till{transform:rotate(-1deg);max-width:360px}
   .hs-paper{padding:22px 20px 18px;font-size:12.5px}
   .hs-shutin{padding:72px 0}
-  .loginsec{padding:60px 0}
   .phead{padding:36px 0 4px}
 }
 /* short laptop screens (1366×768 and the like): a slimmer awning and
