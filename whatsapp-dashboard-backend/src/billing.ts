@@ -41,6 +41,7 @@ import Stripe from 'stripe';
 import axios from 'axios';
 import pool from './db';
 import { AuthedRequest } from './auth';
+import { audit } from './audit';
 
 const DAY = 86_400_000;
 const CACHE_MS = 30_000;
@@ -901,6 +902,8 @@ adminRouter.put('/billing/settings', async (req: AuthedRequest, res: Response) =
     for (const [k, val] of changes) await saveSetting(k, val);
     forget();
     console.log(`🛠️ [admin ${req.merchantId}] billing settings: ${changes.map(([k, val]) => `${k}=${val === '' ? '(empty)' : val}`).join(', ')}`);
+    await audit(req.merchantId, 'billing', `Billing settings: ${changes.map(([k]) => SETTINGS.find(d => d.key === k)?.label || k).join(', ')}`,
+      { after: Object.fromEntries(changes) });
     res.json({ success: true });
   } catch (e) {
     if (missing(e)) return res.status(409).json({ error: 'The database needs migrate_v13.' });
@@ -961,6 +964,7 @@ adminRouter.post('/billing/plans', async (req: AuthedRequest, res: Response) => 
     await pool.query(`INSERT INTO billing_plans (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`, cols.map(c => f[c]));
     plansCache = null;
     console.log(`🛠️ [admin ${req.merchantId}] plan added: ${f.name}, ${money(f.price_pence)} a ${f.billing_interval}`);
+    await audit(req.merchantId, 'billing', `Plan added: ${f.name}, ${money(f.price_pence)} a ${f.billing_interval}`, { after: { code, ...r.fields } });
     res.json({ success: true, code });
   } catch (e) {
     if (missing(e)) return res.status(409).json({ error: 'The database needs migrate_v13.' });
@@ -988,6 +992,8 @@ adminRouter.put('/billing/plans/:id', async (req: AuthedRequest, res: Response) 
     const said = cols.map(c => c === 'price_pence' ? `price ${money(f[c])}` : c === 'features' ? 'what’s included'
       : c === 'active' ? (f[c] ? 'on sale' : 'off sale') : c === 'billing_interval' ? `every ${f[c]}` : c.replace('_', ' '));
     console.log(`🛠️ [admin ${req.merchantId}] plan "${plan.name}" changed: ${said.join(', ')}`);
+    await audit(req.merchantId, 'billing', `Plan "${plan.name}" changed: ${said.join(', ')}`,
+      { before: Object.fromEntries(cols.map(c => [c, (plan as any)[c === 'price_pence' ? 'price_pence' : c === 'billing_interval' ? 'interval' : c]])), after: f });
     res.json({ success: true });
   } catch (e) {
     if (missing(e)) return res.status(409).json({ error: 'The database needs migrate_v13.' });
@@ -1026,6 +1032,7 @@ adminRouter.put('/billing/shops/:id', async (req: AuthedRequest, res: Response) 
     }
     forget(mid);
     console.log(`🛠️ [admin ${req.merchantId}] shop ${mid} (${m[0].business_name}): ${notes.join(', ')}`);
+    await audit(req.merchantId, 'billing', `${m[0].business_name}: ${notes.join(', ')}`, { merchantId: mid, after: b });
     res.json({ success: true });
   } catch (e) {
     if (missing(e)) return res.status(409).json({ error: 'The database needs migrate_v13.' });

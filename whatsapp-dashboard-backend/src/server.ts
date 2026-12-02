@@ -26,6 +26,8 @@ import { cardRoute, drawnCardsProblem } from './cards';
 import { handlePartnerAdded, handleAccountUpdateOther, onboardingConfigProblems } from './onboarding';
 import { verifyStripeEvent, webhookSecretForOrder, saveStripeAccount, getStripeAccount } from './stripe';
 import { billingWebhook, publicPlans, billingGuard, billingRouter, adminRouter, isAdmin, botGate, billingStartup } from './billing';
+import { featuresAdminRouter, featureFlags } from './features';
+import { insightsRouter, orderTotals } from './insights';
 
 dotenv.config();
 
@@ -572,7 +574,10 @@ app.use('/api', requireAuth);
 // its own plan and Yanvio's Admin page stay open.
 app.use('/api', billingGuard);
 app.use('/api/billing', billingRouter);
+app.use('/api/admin/features', featuresAdminRouter);
 app.use('/api/admin', adminRouter);
+// Insights (insights.ts): each part only for shops it's switched on for
+app.use('/api/insights', insightsRouter);
 
 // ─────────────────────────────────────────────────────────────
 // FRONTEND API — merchant-scoped
@@ -589,6 +594,7 @@ app.get('/api/me', async (req: AuthedRequest, res: Response) => {
       channel: channel ? { display_number: channel.display_number, status: 'active' } : null,
       ...(await shopProfile(req.merchantId!)),
       is_admin: isAdmin(req.merchantId),
+      features: await featureFlags(req.merchantId!),
     });
   } catch (e) {
     console.error('Error fetching profile:', e);
@@ -702,6 +708,17 @@ app.get('/api/orders', async (req: AuthedRequest, res: Response) => {
   } catch (error) {
     console.error('Error fetching orders:', error);
     res.status(500).json({ error: 'Failed to fetch orders' });
+  }
+});
+
+// All-time totals for the Orders page: every order, not only the latest
+// 100 that /api/orders/real returns.
+app.get('/api/orders/summary', async (req: AuthedRequest, res: Response) => {
+  try {
+    res.json(await orderTotals(req.merchantId!));
+  } catch (error) {
+    console.error('Error fetching order totals:', error);
+    res.status(500).json({ error: 'Failed to fetch order totals' });
   }
 });
 
