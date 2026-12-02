@@ -11,17 +11,22 @@
 // All API calls, socket handling and business logic are IDENTICAL
 // to the previous version. This is a presentation rebuild.
 // ─────────────────────────────────────────────────────────────
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
 import {
   Search, Send, Clock, Loader, CheckCircle2, X, Phone, LogOut,
   Plus, Trash2, ArrowUp, ArrowDown, CreditCard, Store, Receipt,
   MessagesSquare, Tags, SlidersHorizontal, Sun, Moon,
-  TrendingUp, Inbox, ChevronRight, ChevronDown, Circle, ImagePlus, MapPin, Menu,
+  TrendingUp, Inbox, ChevronRight, ChevronDown, Circle, ImagePlus, MapPin, Menu, BarChart3,
 } from 'lucide-react';
 import { io } from 'socket.io-client';
 import Landing from './Landing';
 import ShopSetup from './ShopSetup';
 import { useBilling, BillingBanner, PlanCard, ReadOnlyNotice, AdminPage, AdminIcon } from './Billing';
+// Insights and the Admin feature switches load only when opened
+const Insights = lazy(() => import('./Insights').then(m => ({ default: m.Insights })));
+const FeaturesAdmin = lazy(() => import('./Features').then(m => ({ default: m.FeaturesAdmin })));
+const InsightsIcon = BarChart3;
+const Waiting = () => <div className="card" style={{ padding: 20, color: 'var(--muted)' }}>Loading…</div>;
 
 const API = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 
@@ -285,6 +290,9 @@ body{background:var(--paper)}
 .yb-hint{overflow-wrap:anywhere}
 .convo-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
+.yv-tabs{display:inline-flex;gap:3px;padding:3px;border:1px solid var(--line);border-radius:12px;background:var(--card);max-width:100%;overflow:hidden}
+.yv-tab{border:none;background:none;color:var(--muted);font:inherit;font-size:13.5px;font-weight:600;padding:7px 13px;border-radius:9px;cursor:pointer;white-space:nowrap}
+.yv-tab[aria-selected="true"]{background:var(--ink);color:var(--card)}
 .tabbar{display:none}
 @media (max-width:980px){ .kpis{grid-template-columns:1fr 1fr} .dockets{grid-template-columns:1fr} }
 @media (max-width:760px){
@@ -1787,6 +1795,7 @@ function SetupGuide({ products, pay, orders, channel, me, go, onDismiss }) {
 function Dashboard({ token, merchant, onLogout }) {
   const [dark, setDark] = useTheme();
   const [view, setView] = useState('orders');
+  const [adminTab, setAdminTab] = useState(() => store.get('yv_admin_tab') === 'billing' ? 'billing' : 'features');
   const [cmd, setCmd] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);   // the ☰ menu on phones
   const menuBtn = useRef(null);
@@ -1803,6 +1812,7 @@ function Dashboard({ token, merchant, onLogout }) {
 
   const [convos, setConvos] = useState([]);
   const [orders, setOrders] = useState([]);
+  const [totals, setTotals] = useState(null); // every order, not only the latest 100
   const [products, setProducts] = useState([]);
   const [me, setMe] = useState(null);
   const [pay, setPay] = useState(null);
@@ -1855,6 +1865,11 @@ function Dashboard({ token, merchant, onLogout }) {
   }, [authFetch]);
   const loadOrders = useCallback(async () => {
     try { const r = await authFetch(`${API}/api/orders/real`); if (r.ok) setOrders(await r.json()); } catch {}
+    try {
+      const r = await authFetch(`${API}/api/orders/summary`);
+      const j = r.ok ? await r.json() : null;
+      if (j && typeof j.orders === 'number' && typeof j.taken === 'number') setTotals(j);
+    } catch {}
   }, [authFetch]);
   const loadProducts = useCallback(async () => {
     try { const r = await authFetch(`${API}/api/products`); if (r.ok) setProducts(await r.json()); } catch {}
@@ -1878,7 +1893,9 @@ function Dashboard({ token, merchant, onLogout }) {
   useEffect(() => {
     loadConvos(); loadOrders(); loadProducts(); loadPay(); loadMe();
     const t = setInterval(() => { loadConvos(); loadOrders(); }, 15000);
-    return () => clearInterval(t);
+    // features switched on or off on the Admin page show up without a reload
+    const t2 = setInterval(loadMe, 120000);
+    return () => { clearInterval(t); clearInterval(t2); };
   }, [loadConvos, loadOrders, loadProducts, loadPay, loadMe]);
 
   /* live */
@@ -2084,7 +2101,14 @@ function Dashboard({ token, merchant, onLogout }) {
   const showSetup = !loading && !setupHidden && !setupDone;
 
   // Yanvio's own Admin page, for the shops in ADMIN_MERCHANT_IDS only
-  const nav = me?.is_admin ? [...NAV, { id: 'admin', label: 'Admin', icon: AdminIcon }] : NAV;
+  // Insights, for shops it's switched on for (Admin → Features)
+  const shopNav = me?.features?.insights
+    ? [...NAV.slice(0, 3), { id: 'insights', label: 'Insights', icon: InsightsIcon }, ...NAV.slice(3)] : NAV;
+  const nav = me?.is_admin ? [...shopNav, { id: 'admin', label: 'Admin', icon: AdminIcon }] : shopNav;
+  // phones: five tabs at most; Admin stays in the ☰ menu
+  const tabs = nav.length > 5 ? nav.filter(n => n.id !== 'admin') : nav;
+  // Insights switched off while it's open: back to Orders
+  useEffect(() => { if (view === 'insights' && me && !me.features?.insights) setView('orders'); }, [view, me]);
   const cmdActions = [
     ...nav.map(n => ({ label: `Go to ${n.label}`, icon: n.icon, run: () => setView(n.id) })),
     { label: dark ? 'Switch to light theme' : 'Switch to dark theme', icon: dark ? Sun : Moon, run: () => setDark(!dark) },
@@ -2162,12 +2186,12 @@ function Dashboard({ token, merchant, onLogout }) {
                 </div>
                 <div className="kpi lift" style={{ animationDelay: '.1s' }}>
                   <div className="lab">All orders</div>
-                  <div className="val dsp mono">{orders.length}</div>
+                  <div className="val dsp mono">{(totals ? totals.orders : orders.length).toLocaleString('en-GB')}</div>
                   <div className="sub">since you started</div>
                 </div>
                 <div className="kpi lift" style={{ animationDelay: '.15s' }}>
                   <div className="lab">Total taken</div>
-                  <div className="val dsp mono">{gbp0(allTime)}</div>
+                  <div className="val dsp mono">{gbp0(totals ? totals.taken : allTime)}</div>
                   <div className="sub">paid orders</div>
                 </div>
               </div>
@@ -2453,7 +2477,21 @@ function Dashboard({ token, merchant, onLogout }) {
           })()}
 
           {/* ═══ ADMIN: Yanvio's own page (ADMIN_MERCHANT_IDS only) ═══ */}
-          {view === 'admin' && me?.is_admin && <AdminPage api={API} authFetch={authFetch} />}
+          {view === 'admin' && me?.is_admin && (
+            <div style={{ display: 'grid', gap: 16 }}>
+              <div className="yv-tabs" role="tablist" aria-label="Admin" style={{ justifySelf: 'start' }}>
+                {[['features', 'Feature switches'], ['billing', 'Billing']].map(([k, l]) => (
+                  <button key={k} role="tab" className="yv-tab" aria-selected={adminTab === k} onClick={() => { setAdminTab(k); store.set('yv_admin_tab', k); }}>{l}</button>
+                ))}
+              </div>
+              {adminTab === 'billing' ? <AdminPage api={API} authFetch={authFetch} /> : <Suspense fallback={<Waiting />}><FeaturesAdmin api={API} authFetch={authFetch} /></Suspense>}
+            </div>
+          )}
+
+          {/* ═══ INSIGHTS: what sells, when, and who (switched on per shop) ═══ */}
+          {view === 'insights' && me?.features?.insights && (
+            <Suspense fallback={<Waiting />}><Insights api={API} authFetch={authFetch} features={me.features} openChat={(id) => setOpenId(id)} /></Suspense>
+          )}
 
           {/* ═══ SETTINGS: the shop's setup page ═══ */}
           {view === 'settings' && (
@@ -2508,7 +2546,7 @@ function Dashboard({ token, merchant, onLogout }) {
 
       {/* mobile tabs */}
       <nav className="tabbar">
-        {nav.map(n => (
+        {tabs.map(n => (
           <button key={n.id} className={`tabbtn${view === n.id ? ' on' : ''}`} onClick={() => setView(n.id)}>
             <n.icon size={19} />{n.label}
             {n.id === 'orders' && queue > 0 && (
