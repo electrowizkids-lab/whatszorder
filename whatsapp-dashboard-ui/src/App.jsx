@@ -17,6 +17,7 @@ import {
   Plus, Trash2, ArrowUp, ArrowDown, CreditCard, Store, Receipt,
   MessagesSquare, Tags, SlidersHorizontal, Sun, Moon,
   TrendingUp, Inbox, ChevronRight, ChevronDown, Circle, ImagePlus, MapPin, Menu, BarChart3,
+  Pencil, AlertTriangle,
 } from 'lucide-react';
 import { io } from 'socket.io-client';
 import Landing from './Landing';
@@ -260,6 +261,21 @@ body{background:var(--paper)}
 .badge-grp{font-size:10px;font-weight:800;letter-spacing:.07em;padding:3px 8px;border-radius:20px;
   background:var(--indigo-soft);color:var(--indigo)}
 .pfoot{padding:10px 16px 13px 34px;border-top:1px solid var(--line-soft)}
+/* stock counts and ✏️ Edit (PATCHES20) */
+.pstock{display:flex;align-items:flex-start;gap:5px;margin-top:3px;font-size:12.5px;line-height:1.35;color:var(--faint)}
+.pstock.low,.pstock.out{color:var(--ember);font-weight:600}
+.pstock svg{flex-shrink:0;margin-top:1px}
+.pstock span{min-width:0}
+.pedit{padding:12px 16px 14px;border-top:1px solid var(--line-soft)}
+.vrow + .pedit,.pedit.opt{padding-left:34px}
+.pedit-row{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start}
+.pedit label{display:grid;gap:4px;font-size:11.5px;font-weight:600;color:var(--muted);min-width:0}
+.pedit .inp{width:100%;padding:8px 11px;font-size:13.5px}
+.pedit-note{margin-top:8px;font-size:12px;color:var(--faint);line-height:1.45}
+.pedit-err{margin-top:8px;font-size:12.5px;color:var(--ember);font-weight:600}
+.stockwarn{display:flex;gap:10px;align-items:flex-start;background:var(--ember-soft);color:var(--ember);
+  border-radius:12px;padding:11px 14px;margin-bottom:14px;font-size:13.5px;line-height:1.5;overflow-wrap:anywhere}
+.stockwarn b{font-weight:700}
 
 /* live whatsapp preview */
 .wapv{position:sticky;top:88px;background:var(--card);border:1px solid var(--line);border-radius:18px;
@@ -353,6 +369,14 @@ function ago(ts) {
 }
 const clock = (ts) => ts ? new Date(ts).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : '';
 const today = (ts) => ts && new Date(ts).toDateString() === new Date().toDateString();
+// Stock (PATCHES20). stock_qty null = the shop doesn't count this item.
+// 'low' at or below its own warning level (5 unless the shop changed it),
+// 'out' at 0: then WhatsApp doesn't show it until more are added.
+const LOW_STOCK_DEFAULT = 5;
+const isCounted = (p) => Boolean(p) && p.stock_qty !== null && p.stock_qty !== undefined;
+const stockState = (p) => !isCounted(p) ? null
+  : p.stock_qty <= 0 ? 'out' : p.stock_qty <= (p.low_stock_at ?? LOW_STOCK_DEFAULT) ? 'low' : 'ok';
+const digits = (v) => String(v).replace(/\D/g, '').slice(0, 6);
 
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
@@ -1829,9 +1853,14 @@ function Dashboard({ token, merchant, onLogout }) {
   const [reply, setReply] = useState('');
   const [sending, setSending] = useState(false);
 
-  const [pForm, setPForm] = useState({ name: '', unit: '', price: '' });
+  const [pForm, setPForm] = useState({ name: '', unit: '', price: '', stock: '' });
   const [vFor, setVFor] = useState(null);
-  const [vForm, setVForm] = useState({ name: '', unit: '', price: '' });
+  const [vForm, setVForm] = useState({ name: '', unit: '', price: '', stock: '' });
+  // ✏️ Edit: the item open for editing, its form, and how saving went
+  const [editId, setEditId] = useState(null);
+  const [eForm, setEForm] = useState(null);
+  const [eBusy, setEBusy] = useState(false);
+  const [eErr, setEErr] = useState('');
   const [shopVat, setShopVat] = useState(null); // the shop's VAT, for each product's VAT choice
   const [imgFor, setImgFor] = useState(null);
   const [imgBusy, setImgBusy] = useState(null);
@@ -1892,7 +1921,8 @@ function Dashboard({ token, merchant, onLogout }) {
 
   useEffect(() => {
     loadConvos(); loadOrders(); loadProducts(); loadPay(); loadMe();
-    const t = setInterval(() => { loadConvos(); loadOrders(); }, 15000);
+    // products too: orders take counted items off, cancelling puts them back
+    const t = setInterval(() => { loadConvos(); loadOrders(); loadProducts(); }, 15000);
     // features switched on or off on the Admin page show up without a reload
     const t2 = setInterval(loadMe, 120000);
     return () => { clearInterval(t); clearInterval(t2); };
@@ -1914,7 +1944,7 @@ function Dashboard({ token, merchant, onLogout }) {
       }
     });
     s.on('order:new', (o) => {
-      loadConvos(); loadOrders();
+      loadConvos(); loadOrders(); loadProducts();
       setToast({ kind: 'new', no: o.order_no, total: o.total_amount });
       setTimeout(() => setToast(null), 6000);
     });
@@ -1924,10 +1954,10 @@ function Dashboard({ token, merchant, onLogout }) {
       setTimeout(() => setToast(null), 6000);
     });
     s.on('order:status', () => loadConvos());
-    s.on('order:real_status', () => loadOrders());
+    s.on('order:real_status', () => { loadOrders(); loadProducts(); });
     s.on('connect_error', () => { /* the 15s poll covers it */ });
     return () => s.disconnect();
-  }, [token, loadConvos, loadOrders]);
+  }, [token, loadConvos, loadOrders, loadProducts]);
 
   useEffect(() => {
     if (!openId) return;
@@ -2005,14 +2035,16 @@ function Dashboard({ token, merchant, onLogout }) {
     } finally { setSending(false); }
   };
 
+  // "In stock" left empty = not counted
+  const withStock = (body, stock) => (stockOn && stock !== '' ? { ...body, stock_qty: Number(stock) } : body);
   const addProduct = async () => {
     if (!pForm.name.trim() || !pForm.price) return;
     try {
       const r = await authFetch(`${API}/api/products`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: pForm.name, unit: pForm.unit || 'pc', price: Number(pForm.price) }),
+        body: JSON.stringify(withStock({ name: pForm.name, unit: pForm.unit || 'pc', price: Number(pForm.price) }, pForm.stock)),
       });
-      if (r.ok) { setPForm({ name: '', unit: '', price: '' }); loadProducts(); }
+      if (r.ok) { setPForm({ name: '', unit: '', price: '', stock: '' }); loadProducts(); }
     } catch {}
   };
   const addVariant = async (pid) => {
@@ -2020,10 +2052,48 @@ function Dashboard({ token, merchant, onLogout }) {
     try {
       const r = await authFetch(`${API}/api/products`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ parent_id: pid, name: vForm.name, unit: vForm.unit || 'pc', price: Number(vForm.price) }),
+        body: JSON.stringify(withStock({ parent_id: pid, name: vForm.name, unit: vForm.unit || 'pc', price: Number(vForm.price) }, vForm.stock)),
       });
-      if (r.ok) { setVForm({ name: '', unit: '', price: '' }); setVFor(null); loadProducts(); }
+      if (r.ok) { setVForm({ name: '', unit: '', price: '', stock: '' }); setVFor(null); loadProducts(); }
     } catch {}
+  };
+  // ✏️ Edit. A product with options has just its name here; each option
+  // has its own unit, price and count.
+  const startEdit = (p, group) => {
+    const f = {
+      name: p.name, unit: p.unit || '', price: Number(p.price || 0).toFixed(2),
+      stock: isCounted(p) ? String(p.stock_qty) : '', warn: p.low_stock_at === null || p.low_stock_at === undefined ? '' : String(p.low_stock_at),
+    };
+    setEErr(''); setEditId(p.id); setEForm({ ...f, group, orig: f });
+  };
+  const saveEdit = async () => {
+    const f = eForm; if (!f || eBusy) return;
+    const name = f.name.trim();
+    if (!name) { setEErr('Please type a name.'); return; }
+    const price = Number(f.price);
+    if (!f.group && (f.price.trim() === '' || !Number.isFinite(price) || price < 0)) { setEErr('Please type a price, such as 4.50.'); return; }
+    // Only what was changed is sent. A count that wasn't touched isn't
+    // written back, so it can't undo an order that came in meanwhile.
+    const body = {};
+    if (name !== f.orig.name) body.name = name;
+    if (!f.group) {
+      if ((f.unit.trim() || 'pc') !== (f.orig.unit || 'pc')) body.unit = f.unit.trim() || 'pc';
+      if (price.toFixed(2) !== f.orig.price) body.price = price;
+      if (stockOn && f.stock !== f.orig.stock) body.stock_qty = f.stock === '' ? null : Number(f.stock);
+      if (stockOn && f.warn !== f.orig.warn) body.low_stock_at = f.warn === '' ? null : Number(f.warn);
+    }
+    if (!Object.keys(body).length) { setEditId(null); return; }
+    setEErr(''); setEBusy(true);
+    try {
+      const r = await authFetch(`${API}/api/products/${editId}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) { setEErr(d.error || 'That wasn’t saved. Please try again.'); return; }
+      setEditId(null); loadProducts();
+    } catch (e) {
+      if (e.message !== 'unauthorized') setEErr('Cannot reach Yanvio right now. Please try again.');
+    } finally { setEBusy(false); }
   };
   const patchProduct = async (id, body) => {
     try {
@@ -2073,6 +2143,21 @@ function Dashboard({ token, merchant, onLogout }) {
   };
 
   /* derived */
+  // Counting needs the server's migrate_v15; until then the list has no stock.
+  // (A shop with no products yet is offered it: an older server just ignores it.)
+  const stockOn = products.length === 0 || 'stock_qty' in products[0];
+  // Everything a customer can buy, named as WhatsApp names it, and those
+  // listed in WhatsApp that are running low or out.
+  const sellables = useMemo(() => {
+    const out = [];
+    for (const t of products.filter(p => !p.parent_id)) {
+      const ks = products.filter(p => p.parent_id === t.id);
+      if (ks.length) ks.forEach(k => out.push({ p: k, label: `${t.name} — ${k.name}`, listed: Boolean(t.active && k.active) }));
+      else out.push({ p: t, label: t.name, listed: Boolean(t.active) });
+    }
+    return out;
+  }, [products]);
+  const stockAlerts = sellables.filter(x => x.listed && ['low', 'out'].includes(stockState(x.p)));
   const paidToday = orders.filter(o => o.payment_status === 'paid' && today(o.created_at))
     .reduce((s, o) => s + Number(o.total_amount || 0), 0);
   const nToday = orders.filter(o => today(o.created_at)).length;
@@ -2133,6 +2218,7 @@ function Dashboard({ token, merchant, onLogout }) {
             <button key={n.id} className={`navbtn${view === n.id ? ' on' : ''}`} onClick={() => setView(n.id)}>
               <n.icon size={17} />{n.label}
               {n.id === 'orders' && queue > 0 && <span className="navcount mono">{queue}</span>}
+              {n.id === 'products' && stockAlerts.length > 0 && <span className="navcount mono" title="Items running low or out of stock">{stockAlerts.length}</span>}
             </button>
           ))}
         </nav>
@@ -2300,11 +2386,61 @@ function Dashboard({ token, merchant, onLogout }) {
 
             // what the customer actually sees, 9 rows per page
             const entries = [];
+            const inStock = (x) => stockState(x) !== 'out'; // sold out = not in WhatsApp
             tops.filter(t => t.active).forEach(t => {
               const ks = kids(t.id).filter(k => k.active);
-              if (ks.length) ks.forEach(k => entries.push({ sec: t.name, name: k.name, price: k.price, unit: k.unit }));
-              else entries.push({ sec: 'Menu', name: t.name, price: t.price, unit: t.unit });
+              if (ks.length) ks.filter(inStock).forEach(k => entries.push({ sec: t.name, name: k.name, price: k.price, unit: k.unit }));
+              else if (inStock(t)) entries.push({ sec: 'Menu', name: t.name, price: t.price, unit: t.unit });
             });
+            // the count under an item's price, red when it's low or out
+            const StockLine = ({ p }) => {
+              const st = stockState(p);
+              if (!st) return null;
+              if (st === 'out') return <div className="pstock out"><AlertTriangle size={13} /><span>Out of stock · hidden from WhatsApp</span></div>;
+              if (st === 'low') return <div className="pstock low"><AlertTriangle size={13} /><span>Only {p.stock_qty} left · running low</span></div>;
+              return <div className="pstock"><span>{p.stock_qty.toLocaleString('en-GB')} in stock</span></div>;
+            };
+            const EditBtn = ({ p, group }) => (
+              <button className="iconbtn" onClick={() => (editId === p.id ? setEditId(null) : startEdit(p, group))}
+                title="Edit" aria-label={`Edit ${p.name}`} aria-expanded={editId === p.id}>
+                <Pencil size={14} />
+              </button>
+            );
+            const setE = (k) => (e) => setEForm(f => ({ ...f, [k]: k === 'stock' || k === 'warn' ? digits(e.target.value)
+              : k === 'price' ? e.target.value.replace(/[^\d.]/g, '') : e.target.value }));
+            const editPanel = (opt) => eForm && (
+              <div className={`pedit${opt ? ' opt' : ''}`} onKeyDown={e => { if (e.key === 'Enter') saveEdit(); if (e.key === 'Escape') setEditId(null); }}>
+                <div className="pedit-row">
+                  <label style={{ flex: '2 1 190px' }}>{opt ? 'Option name' : 'Name'}
+                    <input className="inp" autoFocus maxLength={120} value={eForm.name} onChange={setE('name')} />
+                    <span className="mono" style={{ fontSize: 11, fontWeight: 400, color: eForm.name.length > 24 ? 'var(--ember)' : 'var(--faint)' }}>
+                      {eForm.name.length}/24 shown in WhatsApp
+                    </span>
+                  </label>
+                  {!eForm.group && <>
+                    <label style={{ flex: '1 1 120px' }}>Unit<input className="inp" maxLength={30} value={eForm.unit} onChange={setE('unit')} placeholder="pc" /></label>
+                    <label style={{ flex: '0 1 100px' }}>Price £<input className="inp mono" inputMode="decimal" value={eForm.price} onChange={setE('price')} /></label>
+                    {stockOn && <>
+                      <label style={{ flex: '0 1 110px' }}>In stock<input className="inp mono" inputMode="numeric" value={eForm.stock} onChange={setE('stock')} placeholder="Not counted" /></label>
+                      <label style={{ flex: '0 1 110px' }}>Warn me at<input className="inp mono" inputMode="numeric" value={eForm.warn} onChange={setE('warn')} placeholder={String(LOW_STOCK_DEFAULT)} /></label>
+                    </>}
+                  </>}
+                </div>
+                {!eForm.group && stockOn && (
+                  <div className="pedit-note">
+                    Type how many you have, and each order takes them off; cancelling an order puts them back.
+                    At {eForm.warn === '' ? LOW_STOCK_DEFAULT : eForm.warn} or fewer it shows here in red. At 0 customers can’t order it until you add more.
+                    Leave “In stock” empty to stop counting.
+                  </div>
+                )}
+                {eForm.group && <div className="pedit-note">Each option has its own price and stock: use ✏️ on the option.</div>}
+                {eErr && <div className="pedit-err" role="alert">{eErr}</div>}
+                <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+                  <button className="btn" style={{ padding: '8px 16px', fontSize: 13 }} onClick={saveEdit} disabled={eBusy}>{eBusy ? 'Saving…' : 'Save'}</button>
+                  <button className="chip" onClick={() => setEditId(null)}>Cancel</button>
+                </div>
+              </div>
+            );
             const page1 = entries.slice(0, 9);
             const pages = Math.max(1, Math.ceil(entries.length / 9));
             const secs = [];
@@ -2317,6 +2453,19 @@ function Dashboard({ token, merchant, onLogout }) {
             return (
               <div className="studio">
                 <div>
+                  {stockAlerts.length > 0 && (() => {
+                    const out = stockAlerts.filter(x => stockState(x.p) === 'out'), low = stockAlerts.filter(x => stockState(x.p) === 'low');
+                    const few = (list, f) => list.slice(0, 4).map(f).join(', ') + (list.length > 4 ? ` and ${list.length - 4} more` : '');
+                    return (
+                      <div className="stockwarn lift" role="status">
+                        <AlertTriangle size={17} style={{ flexShrink: 0, marginTop: 2 }} />
+                        <div>
+                          {low.length > 0 && <div><b>Running low:</b> {few(low, x => `${x.label} (${x.p.stock_qty} left)`)}</div>}
+                          {out.length > 0 && <div><b>Out of stock:</b> {few(out, x => x.label)}. Customers can’t order {out.length === 1 ? 'it' : 'them'} until you add more.</div>}
+                        </div>
+                      </div>
+                    );
+                  })()}
                   <div className="card lift" style={{ padding: 18, marginBottom: 14 }}>
                     <div className="dsp" style={{ fontSize: 15, marginBottom: 12 }}>Add an item</div>
                     <div style={{ display: 'flex', gap: 9, flexWrap: 'wrap' }}>
@@ -2330,6 +2479,10 @@ function Dashboard({ token, merchant, onLogout }) {
                         onChange={e => setPForm(f => ({ ...f, unit: e.target.value }))} placeholder="Unit (box of 50)" />
                       <input className="inp mono" style={{ flex: '0 1 110px', width: 'auto', alignSelf: 'flex-start' }} inputMode="decimal" value={pForm.price}
                         onChange={e => setPForm(f => ({ ...f, price: e.target.value.replace(/[^\d.]/g, '') }))} placeholder="£ 0.00" />
+                      {stockOn && (
+                        <input className="inp mono" style={{ flex: '0 1 120px', width: 'auto', alignSelf: 'flex-start' }} inputMode="numeric" value={pForm.stock}
+                          onChange={e => setPForm(f => ({ ...f, stock: digits(e.target.value) }))} placeholder="In stock" title="How many you have. Leave empty if you don’t count it." aria-label="In stock (optional)" />
+                      )}
                       <button className="btn" style={{ alignSelf: 'flex-start' }} onClick={addProduct}>Add</button>
                     </div>
                   </div>
@@ -2360,9 +2513,10 @@ function Dashboard({ token, merchant, onLogout }) {
                               </div>
                               {ks.length
                                 ? <div className="pmeta" style={{ marginTop: 4 }}>Customers pick one option</div>
-                                : <><div className="pprice mono">{gbp(p.price)}</div><div className="pmeta">per {p.unit}</div></>}
+                                : <><div className="pprice mono">{gbp(p.price)}</div><div className="pmeta">per {p.unit}</div><StockLine p={p} /></>}
                             </div>
                             <div className="pacts">
+                              <EditBtn p={p} group={ks.length > 0} />
                               {shopVat?.vat_available && shopVat.vat_rate !== null && shopVat.vat_rate !== undefined && 'vat_rate' in p && (
                                 <select className="chip" aria-label={`VAT on ${p.name}`} title="VAT on this product and its options"
                                   value={p.vat_rate === null ? '' : String(p.vat_rate)}
@@ -2384,9 +2538,10 @@ function Dashboard({ token, merchant, onLogout }) {
                               </button>
                             </div>
                           </div>
+                          {editId === p.id && editPanel(false)}
 
-                          {ks.map((k, ki) => (
-                            <div className="vrow" key={k.id} style={{ opacity: k.active ? 1 : .5 }}>
+                          {ks.map((k, ki) => (<div key={k.id}>
+                            <div className="vrow" style={{ opacity: k.active ? 1 : .5 }}>
                               <div style={{ display: 'grid', gap: 1 }}>
                                 <button className="iconbtn" style={{ width: 21, height: 16, border: 'none' }} onClick={() => move(ks, ki, -1)} disabled={ki === 0}><ArrowUp size={11} /></button>
                                 <button className="iconbtn" style={{ width: 21, height: 16, border: 'none' }} onClick={() => move(ks, ki, 1)} disabled={ki === ks.length - 1}><ArrowDown size={11} /></button>
@@ -2395,8 +2550,10 @@ function Dashboard({ token, merchant, onLogout }) {
                               <div className="pinfo">
                                 <div style={{ fontSize: 14, fontWeight: 600, overflowWrap: 'anywhere' }}>{k.name}</div>
                                 <div className="mono" style={{ fontSize: 12.5, color: 'var(--muted)' }}>{gbp(k.price)} · {k.unit}</div>
+                                <StockLine p={k} />
                               </div>
                               <div className="pacts">
+                                <EditBtn p={k} group={false} />
                                 <Cam p={k} />
                                 <button className="chip" style={{ fontSize: 11.5, padding: '4px 10px' }} onClick={() => patchProduct(k.id, { active: k.active ? 0 : 1 })}>
                                   {k.active ? 'Listed' : 'Hidden'}
@@ -2404,7 +2561,8 @@ function Dashboard({ token, merchant, onLogout }) {
                                 <button className="iconbtn" style={{ color: 'var(--ember)', width: 29, height: 29 }} onClick={() => delProduct(k.id)}><Trash2 size={13} /></button>
                               </div>
                             </div>
-                          ))}
+                            {editId === k.id && editPanel(true)}
+                          </div>))}
 
                           <div className="pfoot">
                             {vFor === p.id ? (
@@ -2415,12 +2573,16 @@ function Dashboard({ token, merchant, onLogout }) {
                                   onChange={e => setVForm(f => ({ ...f, unit: e.target.value }))} placeholder="Unit" />
                                 <input className="inp mono" style={{ flex: '0 1 85px', width: 'auto', padding: '8px 11px', fontSize: 13 }} inputMode="decimal" value={vForm.price}
                                   onChange={e => setVForm(f => ({ ...f, price: e.target.value.replace(/[^\d.]/g, '') }))} placeholder="£" />
+                                {stockOn && (
+                                  <input className="inp mono" style={{ flex: '0 1 95px', width: 'auto', padding: '8px 11px', fontSize: 13 }} inputMode="numeric" value={vForm.stock}
+                                    onChange={e => setVForm(f => ({ ...f, stock: digits(e.target.value) }))} placeholder="In stock" aria-label="In stock (optional)" />
+                                )}
                                 <button className="btn" style={{ padding: '8px 14px', fontSize: 13 }} onClick={() => addVariant(p.id)}>Add</button>
-                                <button className="chip" onClick={() => { setVFor(null); setVForm({ name: '', unit: '', price: '' }); }}>Cancel</button>
+                                <button className="chip" onClick={() => { setVFor(null); setVForm({ name: '', unit: '', price: '', stock: '' }); }}>Cancel</button>
                               </div>
                             ) : (
                               <button className="chip" style={{ borderStyle: 'dashed', color: 'var(--indigo)' }}
-                                onClick={() => { setVFor(p.id); setVForm({ name: '', unit: '', price: '' }); }}>
+                                onClick={() => { setVFor(p.id); setVForm({ name: '', unit: '', price: '', stock: '' }); }}>
                                 <Plus size={13} /> Add an option
                               </button>
                             )}
@@ -2469,7 +2631,7 @@ function Dashboard({ token, merchant, onLogout }) {
                     )}
                   </div>
                   <div className="pvnote">
-                    Names longer than 24 characters are cut off by WhatsApp. Hidden items and empty groups never appear.
+                    Names longer than 24 characters are cut off by WhatsApp. Hidden and sold-out items, and empty groups, never appear.
                   </div>
                 </div>
               </div>
@@ -2549,8 +2711,8 @@ function Dashboard({ token, merchant, onLogout }) {
         {tabs.map(n => (
           <button key={n.id} className={`tabbtn${view === n.id ? ' on' : ''}`} onClick={() => setView(n.id)}>
             <n.icon size={19} />{n.label}
-            {n.id === 'orders' && queue > 0 && (
-              <span className="mono" style={{ position: 'absolute', top: 2, right: '50%', marginRight: -20, background: 'var(--ember)', color: '#fff', fontSize: 9, fontWeight: 700, padding: '1px 5px', borderRadius: 8 }}>{queue}</span>
+            {((n.id === 'orders' && queue > 0) || (n.id === 'products' && stockAlerts.length > 0)) && (
+              <span className="mono" style={{ position: 'absolute', top: 2, right: '50%', marginRight: -20, background: 'var(--ember)', color: '#fff', fontSize: 9, fontWeight: 700, padding: '1px 5px', borderRadius: 8 }}>{n.id === 'orders' ? queue : stockAlerts.length}</span>
             )}
           </button>
         ))}
@@ -2575,6 +2737,7 @@ function Dashboard({ token, merchant, onLogout }) {
                   aria-current={view === n.id ? 'page' : undefined}>
                   <n.icon size={18} />{n.label}
                   {n.id === 'orders' && queue > 0 && <span className="navcount mono">{queue}</span>}
+                  {n.id === 'products' && stockAlerts.length > 0 && <span className="navcount mono" title="Items running low or out of stock">{stockAlerts.length}</span>}
                 </button>
               ))}
             </div>
