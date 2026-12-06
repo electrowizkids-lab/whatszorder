@@ -28,6 +28,7 @@ import { verifyStripeEvent, webhookSecretForOrder, saveStripeAccount, getStripeA
 import { billingWebhook, publicPlans, billingGuard, billingRouter, adminRouter, isAdmin, botGate, billingStartup } from './billing';
 import { featuresAdminRouter, featureFlags } from './features';
 import { insightsRouter, orderTotals } from './insights';
+import { releaseOrderStock, STOCK_MAX } from './stock';
 
 dotenv.config();
 
@@ -841,6 +842,9 @@ app.patch('/api/orders/real/:id/status', async (req: AuthedRequest, res: Respons
     }
 
     await pool.query('UPDATE orders SET status = ? WHERE id = ?', [status, order.id]);
+    // A cancelled order's items go back on the shop's stock counts (once).
+    const restocked = status === 'cancelled' ? await releaseOrderStock(order.id) : 0;
+    if (restocked) console.log(`📦 [merchant ${req.merchantId}] ${restocked} item${restocked === 1 ? '' : 's'} back in stock from ${order.order_no}`);
     emitToMerchant(req.merchantId!, 'order:real_status', { id: order.id, status });
 
     if (status === 'fulfilled') {
@@ -955,6 +959,18 @@ app.get('/api/products', async (req: AuthedRequest, res: Response) => {
       for (const x of v) rate[x.id] = x.vat_rate === null ? null : Number(x.vat_rate);
       for (const r of rows) r.vat_rate = rate[r.id] ?? null;
     } catch { /* not migrated yet */ }
+    // Stock counts the same way (migrate_v15): before it the list loads
+    // without them, and the dashboard doesn't offer counting.
+    try {
+      const [st]: any = await pool.query('SELECT id, stock_qty, low_stock_at FROM products WHERE merchant_id = ?', [req.merchantId]);
+      const by: Record<number, any> = {};
+      for (const x of st) by[x.id] = x;
+      const num = (v: any) => (v === null || v === undefined ? null : Number(v));
+      for (const r of rows) {
+        r.stock_qty = num(by[r.id]?.stock_qty);
+        r.low_stock_at = num(by[r.id]?.low_stock_at);
+      }
+    } catch { /* not migrated yet */ }
     res.json(rows);
   } catch (e) {
     console.error('Error fetching products:', e);
@@ -962,11 +978,22 @@ app.get('/api/products', async (req: AuthedRequest, res: Response) => {
   }
 });
 
+// Stock as typed on the Products page: '' or null = not counted (or, for
+// the warning level, the usual 5); otherwise a whole number, 0 or more.
+// undefined = not a whole number of that kind.
+function stockNumber(v: any): number | null | undefined {
+  if (v === null || v === '') return null;
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 0 && n <= STOCK_MAX ? n : undefined;
+}
+
 app.post('/api/products', async (req: AuthedRequest, res: Response) => {
   const { name, unit, price, parent_id, image_url } = req.body;
   if (!name?.trim() || price === undefined || isNaN(Number(price))) {
     return res.status(400).json({ error: 'Name and a numeric price are required.' });
   }
+  const stock = req.body?.stock_qty === undefined ? null : stockNumber(req.body.stock_qty);
+  if (stock === undefined) return res.status(400).json({ error: 'Stock must be a whole number, 0 or more, or left empty.' });
   try {
     // A sub-product must belong to one of this merchant's top-level items.
     let parentId: number | null = null;
@@ -987,7 +1014,16 @@ app.post('/api/products', async (req: AuthedRequest, res: Response) => {
       'INSERT INTO products (merchant_id, parent_id, name, unit, price, image_url, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)',
       [req.merchantId, parentId, name.trim().slice(0, 120), (unit || 'pc').trim().slice(0, 30), Number(price), image_url || null, mx[0].mx + 1]
     );
-    res.json({ success: true, id: result.insertId });
+    let stockSaved = stock === null;
+    if (stock !== null) {
+      try {
+        await pool.query('UPDATE products SET stock_qty = ? WHERE id = ?', [stock, result.insertId]);
+        stockSaved = true;
+      } catch (e: any) {
+        console.error('⚠️ Stock not saved (has migrate_v15 run?):', e.message);
+      }
+    }
+    res.json({ success: true, id: result.insertId, stock_saved: stockSaved });
   } catch (e) {
     console.error('Error adding product:', e);
     res.status(500).json({ error: 'Failed to add product' });
@@ -998,8 +1034,36 @@ app.patch('/api/products/:id', async (req: AuthedRequest, res: Response) => {
   const allowed = ['name', 'unit', 'price', 'active', 'sort_order', 'image_url'];
   const sets: string[] = [];
   const vals: any[] = [];
+  const body = { ...(req.body || {}) };
+  // Typed in on the Products page (✏️ Edit), so checked as on Add.
+  if (body.name !== undefined) {
+    body.name = String(body.name ?? '').trim().slice(0, 120);
+    if (!body.name) return res.status(400).json({ error: 'The name can’t be empty.' });
+  }
+  if (body.unit !== undefined) body.unit = String(body.unit ?? '').trim().slice(0, 30) || 'pc';
+  if (body.price !== undefined) {
+    const p = Number(body.price);
+    if (body.price === null || body.price === '' || !Number.isFinite(p) || p < 0 || p > 100000) {
+      return res.status(400).json({ error: 'The price must be a number, such as 4.50.' });
+    }
+    body.price = Math.round(p * 100) / 100;
+  }
   for (const f of allowed) {
-    if (req.body[f] !== undefined) { sets.push(`${f} = ?`); vals.push(req.body[f]); }
+    if (body[f] !== undefined) { sets.push(`${f} = ?`); vals.push(body[f]); }
+  }
+  // Stock (migrate_v15): stock_qty empty = not counted; low_stock_at empty = 5.
+  const stockSets: string[] = [];
+  const stockVals: any[] = [];
+  for (const f of ['stock_qty', 'low_stock_at']) {
+    if (!(f in body)) continue;
+    const n = stockNumber(body[f]);
+    if (n === undefined) {
+      return res.status(400).json({ error: f === 'stock_qty'
+        ? 'Stock must be a whole number, 0 or more, or left empty to stop counting.'
+        : 'The warning level must be a whole number, 0 or more, or left empty for 5.' });
+    }
+    stockSets.push(`${f} = ?`);
+    stockVals.push(n);
   }
   // VAT: null = the shop's rate, else one of the UK rates (migrate_v11).
   const vatGiven = req.body && 'vat_rate' in req.body;
@@ -1008,8 +1072,25 @@ app.patch('/api/products/:id', async (req: AuthedRequest, res: Response) => {
   if (vatGiven && vat !== null && !VAT_RATES.includes(vat)) {
     return res.status(400).json({ error: 'VAT can be 0%, 5% or 20% (the UK rates), or the shop’s rate.' });
   }
-  if (!sets.length && !vatGiven) return res.status(400).json({ error: 'Nothing to update' });
+  if (!sets.length && !vatGiven && !stockSets.length) return res.status(400).json({ error: 'Nothing to update' });
   try {
+    // Stock first: before migrate_v15 it can't be saved, and then nothing is.
+    if (stockSets.length) {
+      try {
+        const [r]: any = await pool.query(
+          `UPDATE products SET ${stockSets.join(', ')} WHERE id = ? AND merchant_id = ?`, [...stockVals, req.params.id, req.merchantId]
+        );
+        if (r.affectedRows === 0) return res.status(404).json({ error: 'Not found' });
+      } catch (e: any) {
+        if (e.code !== 'ER_BAD_FIELD_ERROR') throw e;
+        console.error('⚠️ Stock not saved (has migrate_v15 run?):', e.message);
+        return res.status(409).json({ error: 'Stock counts aren’t switched on yet (the database needs migrate_v15).' });
+      }
+      if ('stock_qty' in body) {
+        const n = stockNumber(body.stock_qty);
+        console.log(`📦 [merchant ${req.merchantId}] product ${req.params.id} stock: ${n === null ? 'not counted' : n}`);
+      }
+    }
     if (sets.length) {
       const [result]: any = await pool.query(
         `UPDATE products SET ${sets.join(', ')} WHERE id = ? AND merchant_id = ?`, [...vals, req.params.id, req.merchantId]

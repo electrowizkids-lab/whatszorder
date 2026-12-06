@@ -7,12 +7,16 @@
 // "💳 Pay £X" button when the shop has Stripe connected ➜ Stripe's
 // webhook marks it PAID. The classic list menu is always one tap
 // away, and it is what goes out whenever the cards can't be sent.
+// Stock (stock.ts): an item the shop counts can't be ordered beyond what
+// is left, leaves the menu at 0, and comes off the count when the order
+// is placed.
 // ─────────────────────────────────────────────────────────────
 import pool from './db';
 import crypto from 'crypto';
 import { Channel, sendText, sendList, sendButtons, ListSection, sendCarousel, sendCtaUrl, sendImage, MediaRef } from './wa';
 import { createCheckoutForMerchant } from './stripe';
 import { productCardUrl } from './cards';
+import { stockOf, takeStock, giveBackStock } from './stock';
 
 const GREETING = /^(hi|hii+|hello|hey|namaste|namaskar|menu|order|start|catalog|catalogue)\b/i;
 
@@ -160,23 +164,34 @@ async function sendCatalog(ctx: BotContext, page = 1, withCard = true) {
   const tops = rows.filter((r: any) => !r.parent_id);
   const kidsBy: Record<number, any[]> = {};
   for (const r of rows) if (r.parent_id) (kidsBy[r.parent_id] ||= []).push(r);
+  // Sold-out items stay off the menu until the shop restocks them. A
+  // product whose options have all sold out goes with them.
+  const stock = await stockOf(ctx.merchantId);
+  const soldOut = (id: number) => stock.get(id)?.left === 0;
 
   const entries: { section: string; row: { id: string; title: string; description: string } }[] = [];
   for (const t of tops) {
     const kids = kidsBy[t.id] || [];
     if (kids.length) {
       for (const k of kids) {
+        if (soldOut(k.id)) continue;
         entries.push({
           section: t.name,
           row: { id: `prod_${k.id}`, title: k.name, description: priceLine(k.price, k.unit) },
         });
       }
-    } else {
+    } else if (!soldOut(t.id)) {
       entries.push({
         section: '\ud83d\uded2 Menu',
         row: { id: `prod_${t.id}`, title: t.name, description: priceLine(t.price, t.unit) },
       });
     }
+  }
+
+  if (entries.length === 0) {
+    const wamid = await sendText(ctx.channel, ctx.customerPhone, ALL_SOLD_OUT);
+    await ctx.logOutbound(ALL_SOLD_OUT, wamid);
+    return;
   }
 
   const PER_PAGE = 9; // 10-row WhatsApp limit, minus one nav row
@@ -246,9 +261,12 @@ const QTY_CHOICES = [1, 2, 5];
 
 type Sellable = { id: number; name: string; price: number; unit: string; photo: string | null };
 
+const ALL_SOLD_OUT = 'Sorry, everything is sold out right now. Please check back soon!';
+
 // Everything a customer can order, in the dashboard's order: products
-// with options become one card per option ("Palm Plate — 10″").
-async function loadSellables(merchantId: number): Promise<Sellable[]> {
+// with options become one card per option ("Palm Plate — 10″"). Sold-out
+// items are left out; soldOut says how many, so an empty menu can say why.
+async function loadSellables(merchantId: number): Promise<{ items: Sellable[]; soldOut: number }> {
   const [rows]: any = await pool.query(
     `SELECT id, parent_id, name, unit, price, image_url FROM products
      WHERE merchant_id = ? AND active = 1
@@ -257,16 +275,21 @@ async function loadSellables(merchantId: number): Promise<Sellable[]> {
   );
   const kidsBy: Record<number, any[]> = {};
   for (const r of rows) if (r.parent_id) (kidsBy[r.parent_id] ||= []).push(r);
+  const stock = await stockOf(merchantId);
+  let soldOut = 0;
+  const gone = (id: number) => (stock.get(id)?.left === 0 ? (soldOut++, true) : false);
   const out: Sellable[] = [];
   for (const t of rows.filter((r: any) => !r.parent_id)) {
     const kids = kidsBy[t.id] || [];
     if (kids.length) {
-      for (const k of kids) out.push({ id: k.id, name: `${t.name} — ${k.name}`, price: Number(k.price), unit: k.unit, photo: k.image_url || t.image_url || null });
-    } else {
+      for (const k of kids) {
+        if (!gone(k.id)) out.push({ id: k.id, name: `${t.name} — ${k.name}`, price: Number(k.price), unit: k.unit, photo: k.image_url || t.image_url || null });
+      }
+    } else if (!gone(t.id)) {
       out.push({ id: t.id, name: t.name, price: Number(t.price), unit: t.unit, photo: t.image_url || null });
     }
   }
-  return out;
+  return { items: out, soldOut };
 }
 
 async function findItem(merchantId: number, productId: number): Promise<Sellable | null> {
@@ -391,18 +414,140 @@ async function itemGone(ctx: BotContext) {
   await ctx.logOutbound(msg, wamid);
 }
 
+// ── stock: never more than the shop has left ────────────────
+// How many more of a counted item this customer can add: what's left,
+// less what's already in their basket. null = the shop doesn't count it.
+type Room = { room: number; left: number; warnAt: number; inBasket: number };
+async function roomFor(merchantId: number, data: BotState, productId: number): Promise<Room | null> {
+  const s = (await stockOf(merchantId, [productId])).get(productId);
+  if (!s) return null;
+  const inBasket = data.cart.filter(c => c.product_id === productId).reduce((n, c) => n + c.qty, 0);
+  return { room: Math.max(0, s.left - inBasket), left: s.left, warnAt: s.warnAt, inBasket };
+}
+
+// The quantity buttons for an item with only `room` left: 1 / 2 / 5,
+// without those over it, and ending on room itself (3 left: 1 / 2 / 3).
+function qtyChoices(room: number | null) {
+  if (room === null) return QTY_CHOICES;
+  const c = QTY_CHOICES.filter(n => n <= room);
+  if (room < QTY_CHOICES[QTY_CHOICES.length - 1] && !c.includes(room)) c.push(room);
+  return c;
+}
+
+// Nothing more of a counted item can go in: it has sold out, or the
+// basket already holds all that's left. Then the next queued item, the
+// basket, or the way back to the menu.
+async function cantAdd(ctx: BotContext, data: BotState, name: string, room: Room) {
+  const msg = room.inBasket > 0
+    ? `*${clip(name, 60)}*: all ${room.left} we have left are already in your basket.`
+    : `Sorry, *${clip(name, 60)}* has just sold out.`;
+  data.pending = null;
+  if ((data.queue || []).length > 0) {
+    const wamid = await sendText(ctx.channel, ctx.customerPhone, msg);
+    await ctx.logOutbound(msg, wamid);
+    await askNextQuantity(ctx, data);
+    return;
+  }
+  if (data.cart.length > 0) {
+    await setState(ctx.customerId, 'CART', data);
+    await sendCartReview(ctx, data, undefined, msg);
+    return;
+  }
+  await setState(ctx.customerId, 'IDLE', data);
+  const text = `${msg} Reply *menu* to see what we have now.`;
+  const wamid = await sendText(ctx.channel, ctx.customerPhone, text);
+  await ctx.logOutbound(text, wamid);
+}
+
+// Adds to the basket, never more than is left of a counted item (the
+// customer is told when their number was cut down); then the next queued
+// item's quantity, or the basket.
+async function addCounted(ctx: BotContext, data: BotState, item: Omit<CartItem, 'qty'>, qty: number) {
+  const room = await roomFor(ctx.merchantId, data, item.product_id);
+  let note = '';
+  if (room && qty > room.room) {
+    if (room.room <= 0) {
+      await cantAdd(ctx, data, item.name, room);
+      return;
+    }
+    note = `*${clip(item.name, 60)}*: only ${room.left} left, so I’ve added ${room.room}.` +
+      (room.inBasket > 0 ? ` All ${room.left} are in your basket now.` : '');
+    qty = room.room;
+  }
+  addToCart(data, item, qty);
+  data.pending = null;
+  if ((data.queue || []).length > 0) {
+    if (note) await ctx.logOutbound(note, await sendText(ctx.channel, ctx.customerPhone, note));
+    await askNextQuantity(ctx, data);
+    return;
+  }
+  await setState(ctx.customerId, 'CART', data);
+  await sendCartReview(ctx, data, undefined, note);
+}
+
+// What's left of each counted item in the basket, when a line wants more
+// than that (bought by someone else since it went in); null when it all fits.
+async function shortages(merchantId: number, cart: CartItem[]): Promise<Map<number, number> | null> {
+  const need = new Map<number, number>();
+  for (const c of cart) need.set(c.product_id, (need.get(c.product_id) || 0) + c.qty);
+  const left = new Map<number, number>([...(await stockOf(merchantId, [...need.keys()]))].map(([id, s]) => [id, s.left]));
+  return [...left].some(([id, n]) => (need.get(id) || 0) > n) ? left : null;
+}
+
+// The basket comes down to what's left, the customer is told what changed,
+// and sees the basket again (or, when nothing is left in it, the way back
+// to the menu).
+async function fitBasket(ctx: BotContext, data: BotState, left: Map<number, number>, rules?: OrderRules) {
+  const room = new Map(left);
+  const kept: CartItem[] = [];
+  const said: string[] = [];
+  for (const c of data.cart) {
+    if (!room.has(c.product_id)) { kept.push(c); continue; }
+    const r = room.get(c.product_id)!;
+    if (r <= 0) { said.push(`• *${clip(c.name, 60)}* has sold out`); continue; }
+    if (c.qty > r) {
+      said.push(`• *${clip(c.name, 60)}*: only ${r} left, so your basket now has ${r}`);
+      kept.push({ ...c, qty: r });
+      room.set(c.product_id, 0);
+      continue;
+    }
+    kept.push(c);
+    room.set(c.product_id, r - c.qty);
+  }
+  data.cart = kept;
+  data.pending = null;
+  const note = 'Sorry, your basket has changed:\n' +
+    said.slice(0, 6).join('\n') + (said.length > 6 ? `\n• …and ${said.length - 6} more` : '');
+  console.log(`📦 [merchant ${ctx.merchantId}] basket of customer ${ctx.customerId} cut to what's left (${said.length} line${said.length === 1 ? '' : 's'})`);
+  if (!data.cart.length) {
+    await setState(ctx.customerId, 'IDLE', { cart: [], pending: null, queue: [] });
+    const text = `${note}\n\nReply *menu* to see what we have now.`;
+    await ctx.logOutbound(text, await sendText(ctx.channel, ctx.customerPhone, text));
+    return;
+  }
+  await setState(ctx.customerId, 'CART', data);
+  await sendCartReview(ctx, data, rules, note);
+}
+
 // The product prompt: name, price and quantity buttons 1 / 2 / 5. With
 // withPhoto (ℹ️ Details, list picks) the product's picture sits on top.
 // The number buttons carry the product id, so tapping an old prompt
-// later still adds the right product.
+// later still adds the right product. A counted item offers only what's
+// left, and says so when it's down to the shop's warning level.
 async function askQuantity(ctx: BotContext, data: BotState, item: Sellable, withPhoto: boolean, extra = '') {
+  const room = await roomFor(ctx.merchantId, data, item.id);
+  if (room && room.room <= 0) {
+    await cantAdd(ctx, data, item.name, room);
+    return;
+  }
   data.pending = { product_id: item.id, name: item.name, unit: item.unit, price: item.price };
   await setState(ctx.customerId, 'QTY_WAIT', data);
+  const few = room && room.room <= room.warnAt ? `\n_Only ${room.room} left_` : '';
   const body =
-    `*${item.name}*\n${priceLine(item.price, item.unit)}\n\n` +
+    `*${item.name}*\n${priceLine(item.price, item.unit)}${few}\n\n` +
     `How many would you like? Tap a number, or type one.` +
     (extra ? `\n\n${extra}` : '');
-  const buttons = QTY_CHOICES.map(n => ({ id: `qty:${item.id}:${n}`, title: String(n) }));
+  const buttons = qtyChoices(room ? room.room : null).map(n => ({ id: `qty:${item.id}:${n}`, title: String(n) }));
   const plain = () => sendButtons(ctx.channel, ctx.customerPhone, body, buttons);
   const label = `[How many?] ${item.name} · ${money(item.price)}`;
 
@@ -450,9 +595,9 @@ async function sendMenu(ctx: BotContext, data: BotState, page = 1, banner = fals
     await sendCatalog(ctx);
     return;
   }
-  const items = await loadSellables(ctx.merchantId);
+  const { items, soldOut } = await loadSellables(ctx.merchantId);
   if (items.length === 0) {
-    const msg = 'Our catalog is being set up. Please check back soon!';
+    const msg = soldOut ? ALL_SOLD_OUT : 'Our catalog is being set up. Please check back soon!';
     const wamid = await sendText(ctx.channel, ctx.customerPhone, msg);
     await ctx.logOutbound(msg, wamid);
     return;
@@ -812,9 +957,10 @@ function cartLines(cart: CartItem[]) {
   return cart.map(c => `${c.qty} x ${c.name} ${money(c.qty * c.price)}`).join(', ');
 }
 
-async function sendCartReview(ctx: BotContext, data: BotState, known?: OrderRules) {
+async function sendCartReview(ctx: BotContext, data: BotState, known?: OrderRules, note = '') {
   const rules = known || await getOrderRules(ctx.merchantId);
   const price = priceBasket(data.cart, rules);
+  const top = note ? `${note}\n\n` : ''; // e.g. what changed because something sold out
 
   // Below the shop's minimum there is no Place order button at all,
   // just how much more to add. (cart_confirm checks again by itself:
@@ -826,7 +972,7 @@ async function sendCartReview(ctx: BotContext, data: BotState, known?: OrderRule
     const vatAdded = vatOnTop(rules);
     const before = [vatAdded ? 'VAT' : '', fee ? 'delivery' : ''].filter(Boolean).join(' and ');
     const body = fitted(n =>
-      `${itemLines(data.cart, n)}\n\n*${fee || vatAdded ? 'Subtotal' : 'Total'}: ${money(price.subtotal)}*\n\n` +
+      `${top}${itemLines(data.cart, n)}\n\n*${fee || vatAdded ? 'Subtotal' : 'Total'}: ${money(price.subtotal)}*\n\n` +
       `Our minimum order is *${money(rules.min_order)}*${before ? ` before ${before}` : ''}. ` +
       `Add *${money(price.shortfall)}* more to place your order.`);
     const wamid = await sendButtons(ctx.channel, ctx.customerPhone, body, [
@@ -838,7 +984,7 @@ async function sendCartReview(ctx: BotContext, data: BotState, known?: OrderRule
   }
 
   const body = fitted(n =>
-    `${itemLines(data.cart, n)}\n\n${totalsLines(price)}` +
+    `${top}${itemLines(data.cart, n)}\n\n${totalsLines(price)}` +
     (price.toFreeDelivery > 0 ? `\n\n🚚 Add ${money(price.toFreeDelivery)} more for *free delivery*.` : '') +
     `\n\nReady to place the order?`);
   const wamid = await sendButtons(ctx.channel, ctx.customerPhone, body, [
@@ -970,22 +1116,39 @@ async function placeOrder(ctx: BotContext, data: BotState) {
   }
   let pin = data.pin || null;
   if (!pin && data.addrSaved) pin = (await savedAddress(ctx.customerId))?.pin || null;
-  await createOrder(ctx, data, rules, { address: data.address || null, pin });
+  if (!(await createOrder(ctx, data, rules, { address: data.address || null, pin }))) return;
   await setState(ctx.customerId, 'IDLE', { cart: [], pending: null, queue: [] });
 }
 
+// false when it wasn't placed: something in the basket ran out while the
+// customer was checking out (then they see the basket again, fixed).
 async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules,
-                           where: { address: string | null; pin: string | null } = { address: null, pin: null }) {
+                           where: { address: string | null; pin: string | null } = { address: null, pin: null }): Promise<boolean> {
+  // Counted items come off their counts first, all together, so two
+  // customers can never both buy the last one.
+  const held = await takeStock(ctx.merchantId, data.cart.map(c => ({ product_id: c.product_id, qty: c.qty })));
+  if (!held.ok) {
+    await fitBasket(ctx, data, held.left, rules);
+    return false;
+  }
   const price = priceBasket(data.cart, rules);
   const total = price.total; // items + delivery: what the customer pays
   const orderNo = `WZ${ctx.merchantId}-${Date.now().toString(36).toUpperCase()}`;
 
-  const [orderResult]: any = await pool.query(
-    `INSERT INTO orders (merchant_id, customer_id, order_no, total_amount, status, payment_status)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-    [ctx.merchantId, ctx.customerId, orderNo, total, 'received', 'unpaid']
-  );
-  const orderId = orderResult.insertId;
+  // Taken but not yet written on an order line: goes back if saving fails.
+  const owed = new Map(held.taken);
+  let orderId: number;
+  try {
+    const [orderResult]: any = await pool.query(
+      `INSERT INTO orders (merchant_id, customer_id, order_no, total_amount, status, payment_status)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [ctx.merchantId, ctx.customerId, orderNo, total, 'received', 'unpaid']
+    );
+    orderId = orderResult.insertId;
+  } catch (e) {
+    await giveBackStock(owed).catch(() => { /* logged by the caller's error */ });
+    throw e;
+  }
 
   // Its own statement on purpose: with no delivery charge it never
   // runs, so ordering keeps working on a database without migrate_v8.
@@ -1006,13 +1169,24 @@ async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules,
   }
 
   const lineRate = (c: CartItem) => price.vatRate === null ? null : (rules.product_vat[c.product_id] ?? price.vatRate);
-  for (const item of data.cart) {
-    const [ins]: any = await pool.query(
-      `INSERT INTO order_items (order_id, product_id, name_snap, qty, unit_price, line_total)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [orderId, item.product_id, item.name, item.qty, item.price, item.qty * item.price]
-    );
-    if (price.vatRate !== null) await bestEffortV11('UPDATE order_items SET vat_rate = ? WHERE id = ?', [lineRate(item), ins.insertId]);
+  try {
+    for (const item of data.cart) {
+      const [ins]: any = await pool.query(
+        `INSERT INTO order_items (order_id, product_id, name_snap, qty, unit_price, line_total)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [orderId, item.product_id, item.name, item.qty, item.price, item.qty * item.price]
+      );
+      if (price.vatRate !== null) await bestEffortV11('UPDATE order_items SET vat_rate = ? WHERE id = ?', [lineRate(item), ins.insertId]);
+      // what this line took off the count, so cancelling puts back exactly that
+      const took = Math.min(item.qty, owed.get(item.product_id) || 0);
+      if (took > 0) {
+        await pool.query('UPDATE order_items SET stock_taken = ? WHERE id = ?', [took, ins.insertId]);
+        owed.set(item.product_id, (owed.get(item.product_id) || 0) - took);
+      }
+    }
+  } catch (e) {
+    await giveBackStock(owed).catch(() => { /* logged by the caller's error */ });
+    throw e;
   }
   // The key to this order's receipt page (see receipt.ts).
   await bestEffortV11('UPDATE orders SET receipt_token = ? WHERE id = ? AND receipt_token IS NULL',
@@ -1099,7 +1273,10 @@ async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules,
   const incl = inclText(price);
   const pc = where.address?.match(POSTCODE);
   const to = pc ? ` · to ${`${pc[1]} ${pc[2]}`.toUpperCase()}` : where.address ? ' · address given' : ' · no address';
-  console.log(`🧾 [merchant ${ctx.merchantId}] ORDER ${orderNo} — ${money(total)}${incl} (${data.cart.length} items)${link ? ' + payment link' : ''}${to}`);
+  const counted = [...held.taken.values()].reduce((a, b) => a + b, 0);
+  console.log(`🧾 [merchant ${ctx.merchantId}] ORDER ${orderNo} — ${money(total)}${incl} (${data.cart.length} items)${link ? ' + payment link' : ''}${to}` +
+    (counted ? ` · ${counted} off stock` : ''));
+  return true;
 }
 
 // ── entry point: true = bot handled it, false = ordinary chat ─
@@ -1214,14 +1391,7 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
           return true;
         }
         if (!Number.isInteger(qty) || qty < 1 || qty > 9999) return true;
-        addToCart(data, { product_id: item.id, name: item.name, unit: item.unit, price: item.price }, qty);
-        data.pending = null;
-        if ((data.queue || []).length > 0) {
-          await askNextQuantity(ctx, data);
-          return true;
-        }
-        await setState(ctx.customerId, 'CART', data);
-        await sendCartReview(ctx, data);
+        await addCounted(ctx, data, { product_id: item.id, name: item.name, unit: item.unit, price: item.price }, qty);
         return true;
       }
 
@@ -1261,6 +1431,12 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
         // basket message keeps its Place order button, and the shop may
         // have raised its minimum since.
         const rules = await getOrderRules(ctx.merchantId);
+        // Something may have sold out since it went in the basket.
+        const short = await shortages(ctx.merchantId, data.cart);
+        if (short) {
+          await fitBasket(ctx, data, short, rules);
+          return true;
+        }
         if (!priceBasket(data.cart, rules).meetsMinimum) {
           await sendCartReview(ctx, data, rules);
           return true;
@@ -1321,17 +1497,8 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
         await ctx.logOutbound(ask, wamid);
         return true;
       }
-      addToCart(data, data.pending, qty);
-      data.pending = null;
-
-      // More items queued from an order form? Ask the next one.
-      if ((data.queue || []).length > 0) {
-        await askNextQuantity(ctx, data);
-        return true;
-      }
-
-      await setState(ctx.customerId, 'CART', data);
-      await sendCartReview(ctx, data);
+      // (More items queued from an order form? addCounted asks the next one.)
+      await addCounted(ctx, data, data.pending, qty);
       return true;
     }
 
