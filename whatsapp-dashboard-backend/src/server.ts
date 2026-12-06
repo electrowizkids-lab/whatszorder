@@ -20,9 +20,12 @@ import Stripe from 'stripe';
 import pool, { testDbConnection } from './db';
 import { authRouter, requireAuth, AuthedRequest } from './auth';
 import { channelByPhoneNumberId, channelByMerchantId, sendText, sendCtaUrl, Channel, platformNumberDigits } from './wa';
-import { handleIncomingMessage, pauseBot, sendFallbackFor, keepFallback } from './bot';
+import { handleIncomingMessage, pauseBot, sendFallbackFor, keepFallback, boardInputFor, boardMessage } from './bot';
+import { boardRoute, drawBoard, boardProblem, drawingProblem } from './board';
+import { parseTags, tagsText, SECTION_MAX, DESCRIPTION_MAX, notMigrated as v16Missing, shopLook, loadMenu, looksLikeFood } from './menu';
+import { MENU_COLOURS, colourFromLogo, colourFromName } from './logoColour';
 import { receiptRoute, ensureReceiptToken, receiptUrl, vatLinesOf, vatNumberFrom, formatVatNumber, addressFrom } from './receipt';
-import { cardRoute, drawnCardsProblem } from './cards';
+import { cardRoute, drawnCardsProblem, logoPng } from './cards';
 import { handlePartnerAdded, handleAccountUpdateOther, onboardingConfigProblems } from './onboarding';
 import { verifyStripeEvent, webhookSecretForOrder, saveStripeAccount, getStripeAccount } from './stripe';
 import { billingWebhook, publicPlans, billingGuard, billingRouter, adminRouter, isAdmin, botGate, billingStartup } from './billing';
@@ -153,6 +156,8 @@ app.get('/ping', (_req: Request, res: Response) => {
 // here, the moment the menu is sent. Signed links only (see cards.ts).
 // ─────────────────────────────────────────────────────────────
 app.get('/card/:sig/:file', cardRoute);
+// The menu board picture (board.ts), the same way: signed links only.
+app.get('/board/:sig/:file', boardRoute);
 app.get('/receipt/:token', receiptRoute);
 
 // ─────────────────────────────────────────────────────────────
@@ -971,6 +976,19 @@ app.get('/api/products', async (req: AuthedRequest, res: Response) => {
         r.low_stock_at = num(by[r.id]?.low_stock_at);
       }
     } catch { /* not migrated yet */ }
+    // The new menu's section, description and marks too (migrate_v16):
+    // before it the list loads without them, and the dashboard doesn't
+    // offer them.
+    try {
+      const [mv]: any = await pool.query('SELECT id, section, description, tags FROM products WHERE merchant_id = ?', [req.merchantId]);
+      const by: Record<number, any> = {};
+      for (const x of mv) by[x.id] = x;
+      for (const r of rows) {
+        r.section = by[r.id]?.section || null;
+        r.description = by[r.id]?.description || null;
+        r.tags = parseTags(by[r.id]?.tags);
+      }
+    } catch { /* not migrated yet */ }
     res.json(rows);
   } catch (e) {
     console.error('Error fetching products:', e);
@@ -987,6 +1005,27 @@ function stockNumber(v: any): number | null | undefined {
   return Number.isInteger(n) && n >= 0 && n <= STOCK_MAX ? n : undefined;
 }
 
+// The new menu's fields as typed on the Products page (migrate_v16):
+// only those sent; '' clears one. error says what's wrong with them.
+function menuFields(body: any): { sets: Record<string, string | null>; error?: string } {
+  const sets: Record<string, string | null> = {};
+  const line = (v: any) => String(v ?? '').replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  if (body && 'section' in body) {
+    const s = line(body.section);
+    if (s.length > SECTION_MAX) return { sets, error: `A section name can be up to ${SECTION_MAX} characters.` };
+    sets.section = s || null;
+  }
+  if (body && 'description' in body) {
+    const d = line(body.description);
+    if (d.length > DESCRIPTION_MAX) return { sets, error: `A description can be up to ${DESCRIPTION_MAX} characters.` };
+    sets.description = d || null;
+  }
+  if (body && 'tags' in body) {
+    sets.tags = tagsText(parseTags(Array.isArray(body.tags) ? body.tags.join(',') : body.tags));
+  }
+  return { sets };
+}
+
 app.post('/api/products', async (req: AuthedRequest, res: Response) => {
   const { name, unit, price, parent_id, image_url } = req.body;
   if (!name?.trim() || price === undefined || isNaN(Number(price))) {
@@ -994,6 +1033,8 @@ app.post('/api/products', async (req: AuthedRequest, res: Response) => {
   }
   const stock = req.body?.stock_qty === undefined ? null : stockNumber(req.body.stock_qty);
   if (stock === undefined) return res.status(400).json({ error: 'Stock must be a whole number, 0 or more, or left empty.' });
+  const extra = menuFields(req.body);
+  if (extra.error) return res.status(400).json({ error: extra.error });
   try {
     // A sub-product must belong to one of this merchant's top-level items.
     let parentId: number | null = null;
@@ -1023,7 +1064,19 @@ app.post('/api/products', async (req: AuthedRequest, res: Response) => {
         console.error('⚠️ Stock not saved (has migrate_v15 run?):', e.message);
       }
     }
-    res.json({ success: true, id: result.insertId, stock_saved: stockSaved });
+    // section, description and marks (an option takes its product's section)
+    if (parentId) delete extra.sets.section;
+    const keys = Object.keys(extra.sets).filter(k => extra.sets[k] !== null);
+    let menuSaved = keys.length === 0;
+    if (keys.length) {
+      try {
+        await pool.query(`UPDATE products SET ${keys.map(k => `${k} = ?`).join(', ')} WHERE id = ?`, [...keys.map(k => extra.sets[k]), result.insertId]);
+        menuSaved = true;
+      } catch (e: any) {
+        console.error('⚠️ Section, description and marks not saved (has migrate_v16 run?):', e.message);
+      }
+    }
+    res.json({ success: true, id: result.insertId, stock_saved: stockSaved, menu_saved: menuSaved });
   } catch (e) {
     console.error('Error adding product:', e);
     res.status(500).json({ error: 'Failed to add product' });
@@ -1072,8 +1125,26 @@ app.patch('/api/products/:id', async (req: AuthedRequest, res: Response) => {
   if (vatGiven && vat !== null && !VAT_RATES.includes(vat)) {
     return res.status(400).json({ error: 'VAT can be 0%, 5% or 20% (the UK rates), or the shop’s rate.' });
   }
-  if (!sets.length && !vatGiven && !stockSets.length) return res.status(400).json({ error: 'Nothing to update' });
+  const extra = menuFields(body);
+  if (extra.error) return res.status(400).json({ error: extra.error });
+  const menuKeys = Object.keys(extra.sets);
+  if (!sets.length && !vatGiven && !stockSets.length && !menuKeys.length) return res.status(400).json({ error: 'Nothing to update' });
   try {
+    // The new menu's fields first: before migrate_v16 they can't be saved,
+    // and then nothing is.
+    if (menuKeys.length) {
+      try {
+        const [r]: any = await pool.query(
+          `UPDATE products SET ${menuKeys.map(k => `${k} = ?`).join(', ')} WHERE id = ? AND merchant_id = ?`,
+          [...menuKeys.map(k => extra.sets[k]), req.params.id, req.merchantId]
+        );
+        if (r.affectedRows === 0) return res.status(404).json({ error: 'Not found' });
+      } catch (e: any) {
+        if (!v16Missing(e)) throw e;
+        console.error('⚠️ Section, description and marks not saved (has migrate_v16 run?):', e.message);
+        return res.status(409).json({ error: 'Sections, descriptions and marks aren’t switched on yet (the database needs migrate_v16).' });
+      }
+    }
     // Stock first: before migrate_v15 it can't be saved, and then nothing is.
     if (stockSets.length) {
       try {
@@ -1125,6 +1196,141 @@ app.delete('/api/products/:id', async (req: AuthedRequest, res: Response) => {
   } catch (e) {
     console.error('Error deleting product:', e);
     res.status(500).json({ error: 'Failed to delete product' });
+  }
+});
+
+// Products in a new order (the arrows on the Products page): the ids of
+// a shop's products, or of one product's options, top to bottom. One
+// statement, so the list is never half reordered.
+app.post('/api/products/reorder', async (req: AuthedRequest, res: Response) => {
+  const raw = Array.isArray(req.body?.ids) ? req.body.ids : [];
+  const ids: number[] = raw.map(Number).filter((n: number) => Number.isInteger(n) && n > 0);
+  if (!ids.length || ids.length !== raw.length || ids.length > 2000 || new Set(ids).size !== ids.length) {
+    return res.status(400).json({ error: 'Nothing to reorder.' });
+  }
+  try {
+    const [own]: any = await pool.query('SELECT id, parent_id FROM products WHERE merchant_id = ? AND id IN (?)', [req.merchantId, ids]);
+    if (own.length !== ids.length) return res.status(404).json({ error: 'Not found' });
+    if (new Set(own.map((r: any) => r.parent_id ?? 0)).size !== 1) return res.status(400).json({ error: 'Products and options are ordered separately.' });
+    await pool.query(
+      `UPDATE products SET sort_order = CASE id ${ids.map(() => 'WHEN ? THEN ?').join(' ')} END WHERE merchant_id = ? AND id IN (?)`,
+      [...ids.flatMap((id, i) => [id, i + 1]), req.merchantId, ids]
+    );
+    res.json({ success: true });
+  } catch (e) {
+    console.error('Error reordering products:', e);
+    res.status(500).json({ error: 'Failed to reorder' });
+  }
+});
+
+// Renaming a section renames it on all its products ('' takes them out
+// of any section).
+app.patch('/api/menu-sections', async (req: AuthedRequest, res: Response) => {
+  const line = (v: any) => String(v ?? '').replace(/\s+/g, ' ').trim();
+  const from = line(req.body?.from), to = line(req.body?.to);
+  if (!from) return res.status(400).json({ error: 'Which section?' });
+  if (to.length > SECTION_MAX) return res.status(400).json({ error: `A section name can be up to ${SECTION_MAX} characters.` });
+  try {
+    const [r]: any = await pool.query(
+      'UPDATE products SET section = ? WHERE merchant_id = ? AND parent_id IS NULL AND LOWER(section) = LOWER(?)', [to || null, req.merchantId, from]);
+    console.log(`🗂️ [merchant ${req.merchantId}] section renamed (${r.affectedRows} product${r.affectedRows === 1 ? '' : 's'})`);
+    res.json({ success: true, changed: r.affectedRows });
+  } catch (e: any) {
+    if (v16Missing(e)) return res.status(409).json({ error: 'Sections aren’t switched on yet (the database needs migrate_v16).' });
+    console.error('Error renaming a section:', e);
+    res.status(500).json({ error: 'Failed to rename the section' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────
+// THE MENU BOARD — its look, and a preview for the Products page
+// The colour is one of a few deep colours chosen to stay readable (or
+// none: picked from the logo); "sells food" decides "Our menu" and the
+// allergy note (none: worked out from the products).
+// ─────────────────────────────────────────────────────────────
+app.get('/api/menu-settings', async (req: AuthedRequest, res: Response) => {
+  try {
+    let available = true;
+    try { await pool.query('SELECT menu_colour, sells_food FROM merchants WHERE id = ?', [req.merchantId]); }
+    catch (e: any) { if (v16Missing(e)) available = false; else throw e; }
+    const look = await shopLook(req.merchantId!);
+    const menu = await loadMenu(req.merchantId!, look.ownNumbers);
+    const logo = look.logo ? await logoPng(look.logo) : null;
+    const fromLogo = colourFromLogo(logo);
+    res.json({
+      available,
+      menu_colour: look.colour,
+      sells_food: look.food,
+      auto_colour: fromLogo || colourFromName(look.name),
+      auto_from: fromLogo ? 'logo' : 'name',
+      food_guess: looksLikeFood(menu),
+      colours: MENU_COLOURS.map(c => ({ name: c.name, hex: c.hex })),
+      sections: menu.named ? menu.sections.map(s => s.name) : [],
+    });
+  } catch (e) {
+    console.error('Error loading the menu settings:', e);
+    res.status(500).json({ error: 'Failed to load the menu settings' });
+  }
+});
+
+app.put('/api/menu-settings', async (req: AuthedRequest, res: Response) => {
+  const body = req.body || {};
+  const sets: string[] = [], vals: any[] = [];
+  if ('menu_colour' in body) {
+    const c = body.menu_colour === null || body.menu_colour === '' ? null : String(body.menu_colour).toUpperCase();
+    if (c !== null && !MENU_COLOURS.some(x => x.hex === c)) return res.status(400).json({ error: 'Choose one of the menu colours, or Automatic.' });
+    sets.push('menu_colour = ?'); vals.push(c);
+  }
+  if ('sells_food' in body) {
+    const v = body.sells_food;
+    sets.push('sells_food = ?'); vals.push(v === null || v === '' ? null : (v === true || v === 1 || v === '1') ? 1 : 0);
+  }
+  if (!sets.length) return res.status(400).json({ error: 'Nothing to update' });
+  try {
+    await pool.query(`UPDATE merchants SET ${sets.join(', ')} WHERE id = ?`, [...vals, req.merchantId]);
+  } catch (e: any) {
+    if (v16Missing(e)) return res.status(409).json({ error: 'The menu board isn’t switched on yet (the database needs migrate_v16).' });
+    console.error('Error saving the menu settings:', e);
+    return res.status(500).json({ error: 'Failed to save' });
+  }
+  console.log(`🪧 [merchant ${req.merchantId}] menu board look saved`);
+  res.json({ success: true });
+});
+
+// The shop's board as customers will see it now (no caching: it changes
+// with every edit).
+app.get('/api/menu-board.png', async (req: AuthedRequest, res: Response) => {
+  const problem = drawingProblem();
+  if (problem) return res.status(503).json({ error: 'The menu board can’t be drawn on this server.', detail: problem });
+  try {
+    const input = await boardInputFor(req.merchantId!);
+    if (!input) return res.status(404).json({ error: 'Add an item to see your menu board.' });
+    const { png } = await drawBoard(input);
+    res.set({ 'Content-Type': 'image/png', 'Cache-Control': 'no-store' });
+    res.send(png);
+  } catch (e: any) {
+    console.error('❌ Menu board preview failed:', e.message);
+    res.status(500).json({ error: 'The menu board couldn’t be drawn.' });
+  }
+});
+
+// …and the message it comes in: the words and the buttons under it.
+app.get('/api/menu-preview', async (req: AuthedRequest, res: Response) => {
+  try {
+    const m = await boardMessage(req.merchantId!, null);
+    res.json({
+      available: m.menu.v16,
+      board: !boardProblem(),
+      body: m.body(true),
+      footer: m.footer,
+      buttons: m.buttons.map(b => b.title),
+      sections: m.menu.sections.map(s => ({ name: s.name, items: s.items.filter(i => !i.soldOut).length })),
+      popular: m.menu.popular.map(i => i.name),
+      food: m.food,
+    });
+  } catch (e) {
+    console.error('Error loading the menu preview:', e);
+    res.status(500).json({ error: 'Failed to load the preview' });
   }
 });
 
@@ -1355,6 +1561,10 @@ server.listen(PORT, async () => {
   if (cardsGap) console.warn(`⚠️  Product cards for items without a photo are off: ${cardsGap}. Those shops get the list menu.`);
   else console.log('🎨 Product cards ready: items without a photo get a drawn card');
   if (process.env.MENU_CARDS === 'off') console.warn('⚠️  MENU_CARDS=off: every shop gets the list menu, not the photo cards.');
+  const boardGap = boardProblem();
+  if (boardGap) console.warn(`⚠️  Menu board picture is off: ${boardGap}. "Hi" gets the menu in words.`);
+  else console.log('🪧 Menu board ready: "hi" gets a picture of the whole menu (once migrate_v16 has run)');
+  if (process.env.MENU_BOARD === 'off') console.warn('⚠️  MENU_BOARD=off: customers get the menu cards as before, not the board.');
   await testDbConnection();
   await billingStartup();
 });

@@ -181,9 +181,10 @@ export function renderProductCard(input: CardInput, logoPng: Buffer | null = nul
 // fetches a link within seconds of the message going out. (If this ever
 // runs on more than one server, give them all the same CARD_SECRET.)
 const SECRET = process.env.CARD_SECRET || crypto.randomBytes(32).toString('hex');
-const sign = (data: string) => crypto.createHmac('sha256', SECRET).update(data).digest('base64url').slice(0, 24);
+// (The menu board's links, in board.ts, are signed the same way.)
+export const sign = (data: string) => crypto.createHmac('sha256', SECRET).update(data).digest('base64url').slice(0, 24);
 
-function publicBase(): string | null {
+export function publicBase(): string | null {
   const b = (process.env.PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
   return /^https:\/\/[^/\s]+$/.test(b) ? b : null;
 }
@@ -209,7 +210,7 @@ export function productCardUrl(input: CardInput): string {
 const drawn = new Map<string, Buffer>(); // the most recent cards, oldest first
 const DRAWN_KEEP = 60;
 
-function sameSignature(a: string, b: string) {
+export function sameSignature(a: string, b: string) {
   const x = Buffer.from(a), y = Buffer.from(b);
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 }

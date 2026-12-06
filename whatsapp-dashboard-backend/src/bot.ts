@@ -10,6 +10,9 @@
 // Stock (stock.ts): an item the shop counts can't be ordered beyond what
 // is left, leaves the menu at 0, and comes off the count when the order
 // is placed.
+// The new menu (migrate_v16): "hi" gets the menu board, a picture of the
+// whole menu, and the cards come a section at a time; customers can also
+// type their order. See THE NEW MENU below.
 // ─────────────────────────────────────────────────────────────
 import pool from './db';
 import crypto from 'crypto';
@@ -17,6 +20,9 @@ import { Channel, sendText, sendList, sendButtons, ListSection, sendCarousel, se
 import { createCheckoutForMerchant } from './stripe';
 import { productCardUrl } from './cards';
 import { stockOf, takeStock, giveBackStock } from './stock';
+import { loadMenu, shopLook, lastOrder, paysByCard, looksLikeFood, DIET, TAG_WORDS, Menu, MenuItem, ShopLook, Tag } from './menu';
+import { boardLink, boardSource, BoardInput, BoardRow, BoardSection, BoardMark } from './board';
+import { parseOrder, quantityOnly, Line } from './orderText';
 
 const GREETING = /^(hi|hii+|hello|hey|namaste|namaskar|menu|order|start|catalog|catalogue)\b/i;
 
@@ -259,7 +265,8 @@ async function sendCatalog(ctx: BotContext, page = 1, withCard = true) {
 const CARDS_PER_PAGE = 10;
 const QTY_CHOICES = [1, 2, 5];
 
-type Sellable = { id: number; name: string; price: number; unit: string; photo: string | null };
+// about: a line about the dish and its marks, shown under ℹ️ Details (new menu)
+type Sellable = { id: number; name: string; price: number; unit: string; photo: string | null; about?: string };
 
 const ALL_SOLD_OUT = 'Sorry, everything is sold out right now. Please check back soon!';
 
@@ -544,7 +551,7 @@ async function askQuantity(ctx: BotContext, data: BotState, item: Sellable, with
   await setState(ctx.customerId, 'QTY_WAIT', data);
   const few = room && room.room <= room.warnAt ? `\n_Only ${room.room} left_` : '';
   const body =
-    `*${item.name}*\n${priceLine(item.price, item.unit)}${few}\n\n` +
+    `*${item.name}*\n${priceLine(item.price, item.unit)}${item.about ? `\n${clip(item.about, 400)}` : ''}${few}\n\n` +
     `How many would you like? Tap a number, or type one.` +
     (extra ? `\n\n${extra}` : '');
   const buttons = qtyChoices(room ? room.room : null).map(n => ({ id: `qty:${item.id}:${n}`, title: String(n) }));
@@ -589,7 +596,25 @@ async function sendBanner(ctx: BotContext, shop: { name: string; logo: string | 
   }
 }
 
+// The menu: the board (new menu), or the cards as before.
 async function sendMenu(ctx: BotContext, data: BotState, page = 1, banner = false) {
+  if (newMenuWanted()) {
+    const known = await menuFor(ctx.merchantId);
+    if (known.menu.v16) { await sendBoard(ctx, data, known); return; }
+  }
+  await sendCardsMenu(ctx, data, page, banner);
+}
+
+// "Add more": the sections (new menu), or the cards as before.
+async function sendMoreMenu(ctx: BotContext, data: BotState) {
+  if (newMenuWanted()) {
+    const known = await menuFor(ctx.merchantId);
+    if (known.menu.v16) { await sendSections(ctx, data, 1, '', known); return; }
+  }
+  await sendCardsMenu(ctx, data);
+}
+
+async function sendCardsMenu(ctx: BotContext, data: BotState, page = 1, banner = false) {
   if (process.env.MENU_CARDS === 'off') {
     if (banner) await sendBanner(ctx, await shopInfo(ctx.merchantId));
     await sendCatalog(ctx);
@@ -671,6 +696,518 @@ async function sendMenuOptions(ctx: BotContext, data: BotState, p: number, pages
   lines.push('Prefer to choose from a list? Tap *📋 Full list*.');
   const wamid = await sendButtons(ctx.channel, ctx.customerPhone, lines.join('\n'), buttons);
   await ctx.logOutbound(`[Menu options] ${buttons.map(b => b.title).join(' · ')}`, wamid);
+}
+
+// ── THE NEW MENU: the board, sections, typed orders (migrate_v16) ──
+// "Hi" gets the menu board (board.ts): one picture of the whole menu,
+// with [🛍️ Start order] [🔁 Order again] [⭐ Popular] under it.
+//   Start order  → the sections, as a list (a shop with one section goes
+//                  straight to its cards) → that section's cards, drawn
+//                  as before, now with the dish's marks and a line about
+//                  it: 🛒 Add · ℹ️ Details.
+//   Order again  → the customer's last order, back in the basket.
+//   Popular      → the best sellers' cards.
+// Customers can also just type: "2 samosa, 1 mango lassi" goes into the
+// basket, "biryani" shows the biryanis, "desserts" that section
+// (orderText.ts). From the basket on, nothing has changed.
+// Before migrate_v16, or with MENU_BOARD=off, the menu is as it was.
+const newMenuWanted = () => process.env.MENU_BOARD !== 'off' && process.env.MENU_CARDS !== 'off';
+
+async function menuFor(merchantId: number): Promise<{ look: ShopLook; menu: Menu }> {
+  const look = await shopLook(merchantId);
+  return { look, menu: await loadMenu(merchantId, look.ownNumbers) };
+}
+
+const MARK_TEXT: Record<string, string> = { v: '(V)', vg: '(VG)', gf: '(GF)', halal: 'Halal', spicy: '🌶️' };
+const marksText = (tags: Tag[]) => DIET.filter(t => tags.includes(t)).map(t => MARK_TEXT[t]).join(' ');
+const marksWords = (tags: Tag[]) => DIET.filter(t => tags.includes(t)).map(t => (t === 'spicy' ? 'Spicy 🌶️' : TAG_WORDS[t])).join(' · ');
+const badgeText = (it: MenuItem) =>
+  it.low && it.left !== null ? `Only ${it.left} left` : it.popular ? '⭐ Popular' : it.tags.includes('new') ? '🆕 New' : '';
+const ALLERGY_LINE = '_Food allergy or intolerance? Please message us before you order._';
+
+// The dish, for askQuantity: with its description and marks in words.
+function sellable(it: MenuItem, _food = false): Sellable {
+  const about = [it.description, [marksWords(it.tags), it.popular ? '⭐ Popular' : it.tags.includes('new') ? '🆕 New' : ''].filter(Boolean).join(' · ')]
+    .filter(Boolean).join('\n');
+  return { id: it.id, name: it.name, price: it.price, unit: it.unit, photo: it.photo, about };
+}
+
+// A card's text: name; price, marks and badge; a line about it (≤ 160).
+function itemCardText(it: MenuItem): string {
+  let t = `*${clip(it.name, 60)}*\n${[priceLine(it.price, it.unit), marksText(it.tags), badgeText(it)].filter(Boolean).join(' · ')}`;
+  if (it.description) {
+    const room = 160 - t.length - 1;
+    if (room >= 12) t += `\n${clip(it.description, room)}`;
+  }
+  return t.length > 160 ? t.slice(0, 159) + '…' : t;
+}
+
+// "2 samosa, 1 mango lassi", from the shop's own dishes (popular first)
+function exampleText(menu: Menu): string {
+  const short = (it: MenuItem) => {
+    const s = it.name.replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+    const w = s.split(' ');
+    return clip(w.length > 3 ? w.slice(0, 3).join(' ') : s, 28);
+  };
+  const pool = [...menu.popular, ...menu.available.filter(i => !i.option), ...menu.available];
+  const picked: MenuItem[] = [];
+  for (const it of pool) {
+    if (picked.length >= 2) break;
+    if (!picked.some(p => p.id === it.id || short(p) === short(it))) picked.push(it);
+  }
+  if (!picked.length) return '';
+  return picked.map((it, i) => `${i ? 1 : 2} ${short(it)}`).join(', ');
+}
+
+// ── the board itself ──
+const poundsShort = (n: number) => (Number.isInteger(Math.round(n * 100) / 100) ? `£${Math.round(n)}` : money(n));
+function boardNote(r: OrderRules): string {
+  const bits: string[] = [];
+  if (r.min_order > 0) bits.push(`Min order ${poundsShort(r.min_order)}`);
+  if (r.delivery_fee > 0) bits.push(`Delivery ${poundsShort(r.delivery_fee)}${r.free_over ? `, free over ${poundsShort(r.free_over)}` : ''}`);
+  if (vatOnTop(r)) bits.push('Prices exclude VAT');
+  return bits.join(' · ');
+}
+
+function boardSections(menu: Menu): BoardSection[] {
+  const dietOf = (tags: Tag[]) => DIET.filter(t => tags.includes(t)) as BoardMark[];
+  return menu.sections.map(s => {
+    const groups = new Map<number, MenuItem[]>();
+    for (const it of s.items) {
+      if (!groups.has(it.topId)) groups.set(it.topId, []);
+      groups.get(it.topId)!.push(it);
+    }
+    const rows: BoardRow[] = [];
+    for (const its of groups.values()) {
+      const first = its[0];
+      if (its.length === 1 && !first.option) {
+        rows.push({
+          name: first.name, price: money(first.price), marks: dietOf(first.tags),
+          badge: first.soldOut ? 'out' : first.low ? 'low' : first.popular ? 'popular' : first.tags.includes('new') ? 'new' : null,
+          ...(first.low && first.left !== null ? { left: first.left } : {}),
+          desc: first.description, options: '',
+        });
+        continue;
+      }
+      // a product with options: one line, its options underneath
+      const live = its.filter(i => !i.soldOut);
+      const prices = live.map(i => i.price);
+      const lo = Math.min(...prices), hi = Math.max(...prices);
+      rows.push({
+        name: first.product,
+        price: live.length ? (lo === hi ? money(lo) : `from ${money(lo)}`) : '',
+        marks: dietOf(first.tags).filter(m => its.every(i => i.tags.includes(m))),
+        badge: !live.length ? 'out' : live.some(i => i.popular) ? 'popular' : its.some(i => i.tags.includes('new')) ? 'new' : null,
+        desc: first.description,
+        options: live.map(i => (lo === hi ? i.option : `${i.option} ${money(i.price)}`)).join(' · '),
+      });
+    }
+    return { title: menu.named ? s.name : '', rows };
+  });
+}
+
+function buildBoard(menu: Menu, look: ShopLook, rules: OrderRules, food: boolean, byCard: boolean): BoardInput {
+  const one = menu.sections.length <= 1;
+  return {
+    shop: look.name,
+    logo: look.logo,
+    colour: look.colour,
+    heading: food ? 'Our menu' : 'Our products',
+    sections: boardSections(menu),
+    note: boardNote(rules),
+    example: exampleText(menu),
+    allergy: food,
+    steps: ['Tap Start order', one ? 'Swipe the cards' : 'Choose a section', one ? 'Tap Add on what you like' : 'Add what you like',
+            byCard ? 'Pay securely by card' : 'Confirm your order'],
+  };
+}
+
+// The board as it is right now (the dashboard's preview, and a board
+// link this server no longer remembers). null for a shop without products.
+export async function boardInputFor(merchantId: number): Promise<BoardInput | null> {
+  const { look, menu } = await menuFor(merchantId);
+  if (!menu.items.length) return null;
+  const rules = await getOrderRules(merchantId);
+  return buildBoard(menu, look, rules, look.food ?? looksLikeFood(menu), await paysByCard(merchantId));
+}
+boardSource(boardInputFor);
+
+// What the board message says and offers, for the dashboard's preview too.
+export async function boardMessage(merchantId: number, customerId: number | null, known?: { look: ShopLook; menu: Menu }) {
+  const { look, menu } = known || await menuFor(merchantId);
+  const rules = await getOrderRules(merchantId);
+  const food = look.food ?? looksLikeFood(menu);
+  const last = customerId ? await lastOrder(merchantId, customerId, menu) : null;
+  const buttons: { id: string; title: string }[] = [{ id: 'menu:start', title: '🛍️ Start order' }];
+  if (last && last.lines.length) buttons.push({ id: 'menu:again', title: '🔁 Order again' });
+  if (menu.popular.length) buttons.push({ id: 'menu:popular', title: '⭐ Popular' });
+  if (buttons.length < 3) buttons.push({ id: 'menu:list', title: '📋 Full list' });
+  const ex = exampleText(menu);
+  const intro = `Tap *Start order* to choose, or just type what you’d like${ex ? `, e.g. _${ex}_` : ''}.`;
+  const note = rulesNote(rules);
+  const body = (picture: boolean) => {
+    const live = menu.named ? menu.sections.filter(s => s.items.some(i => !i.soldOut)).map(s => s.name) : [];
+    return [
+      `*${look.name}*`,
+      !picture && live.length ? clip(`${food ? 'Our menu' : 'Our range'}: ${live.join(' · ')}`, 400) : '',
+      intro,
+      note ? `\n${note}` : '',
+    ].filter(Boolean).join('\n');
+  };
+  return {
+    look, menu, rules, food, buttons, body,
+    footer: food ? 'Allergies? Please ask us before you order.' : '',
+    input: buildBoard(menu, look, rules, food, await paysByCard(merchantId)),
+  };
+}
+
+const nothingToOrder = async (ctx: BotContext, menu: Menu) => {
+  const msg = menu.soldOut ? ALL_SOLD_OUT : 'Our catalog is being set up. Please check back soon!';
+  await ctx.logOutbound(msg, await sendText(ctx.channel, ctx.customerPhone, msg));
+};
+
+// "Hi": the board, and its buttons. Without the picture when it can't be
+// drawn here, or when WhatsApp can't fetch it (then the same message
+// goes again in words, with the sections listed).
+async function sendBoard(ctx: BotContext, data: BotState, known?: { look: ShopLook; menu: Menu }) {
+  const m = await boardMessage(ctx.merchantId, ctx.customerId, known);
+  if (!m.menu.available.length) { await nothingToOrder(ctx, m.menu); return; }
+  const footer = m.footer ? { footer: m.footer } : {};
+  const plain = () => sendButtons(ctx.channel, ctx.customerPhone, m.body(false), m.buttons, { header: `🛍️ ${m.look.name}`, ...footer });
+  const label = `[Menu board] ${m.buttons.map(b => b.title).join(' · ')}`;
+  let wamid: string | null = null;
+  try {
+    const link = boardLink(ctx.merchantId, m.input);
+    wamid = await sendButtons(ctx.channel, ctx.customerPhone, m.body(true), m.buttons, { header: { link }, ...footer });
+    keepFallback(wamid, `[merchant ${ctx.merchantId}] The menu board for ${ctx.customerPhone}`, async () => {
+      await ctx.logOutbound(`${label} (without the picture)`, await plain());
+    });
+    const counted = m.input.sections.reduce((n, s) => n + s.rows.length, 0);
+    console.log(`🪧 [merchant ${ctx.merchantId}] menu board sent: ${m.input.sections.length} section${m.input.sections.length === 1 ? '' : 's'}, ${counted} line${counted === 1 ? '' : 's'}`);
+  } catch (e: any) {
+    console.error('❌ Menu board failed, sending it without the picture:', e.message);
+    wamid = await plain();
+  }
+  await ctx.logOutbound(label, wamid);
+}
+
+const basketLine = (data: BotState) => {
+  const n = data.cart.reduce((s, c) => s + c.qty, 0);
+  return n ? `🧺 ${n} item${n > 1 ? 's' : ''} in your basket · ${money(cartTotal(data.cart))}` : '';
+};
+
+// Start order: the sections as a list, with "⭐ Popular" first. A shop
+// with one section goes straight to its cards.
+async function sendSections(ctx: BotContext, data: BotState, page = 1, note = '', known?: { look: ShopLook; menu: Menu }) {
+  const { look, menu } = known || await menuFor(ctx.merchantId);
+  const live = menu.sections.filter(s => s.items.some(i => !i.soldOut));
+  if (!live.length) { await nothingToOrder(ctx, menu); return; }
+  if (live.length === 1) { await sendSectionCards(ctx, data, live[0].name, 1, { look, menu }, note); return; }
+  const rows: { id: string; title: string; description?: string }[] = [];
+  const popular = page === 1 && menu.popular.length > 0;
+  if (popular) rows.push({ id: 'popular', title: '⭐ Popular', description: clip(`Customer favourites: ${menu.popular.slice(0, 3).map(i => i.product).join(', ')}`, 72) });
+  const room = 10 - rows.length;
+  const firstPage = 10 - (menu.popular.length ? 1 : 0);
+  const start = page === 1 ? 0 : firstPage - 1 + (page - 2) * 9;
+  const rest = live.slice(start);
+  const fits = rest.length <= room;
+  const shown = fits ? rest : rest.slice(0, room - 1);
+  for (const s of shown) {
+    const its = s.items.filter(i => !i.soldOut);
+    const lo = Math.min(...its.map(i => i.price));
+    rows.push({ id: `sec:${s.name}`, title: clip(s.name, 24), description: clip(`${its.length} item${its.length > 1 ? 's' : ''} · from ${money(lo)}`, 72) });
+  }
+  if (!fits) rows.push({ id: `secs:${page + 1}`, title: 'More sections ▶', description: `${rest.length - shown.length} more` });
+  const ex = exampleText(menu).split(', ')[0];
+  const food = look.food ?? looksLikeFood(menu);
+  const body = [note, 'Choose a section 👇', basketLine(data)].filter(Boolean).join('\n\n');
+  const wamid = await sendList(ctx.channel, ctx.customerPhone, {
+    header: look.name,
+    body,
+    buttonLabel: 'Choose a section',
+    footer: ex ? clip(`Or just type your order, e.g. ${ex}`, 60) : 'Or just type your order',
+    sections: [{ title: food ? 'Our menu' : 'Our range', rows }],
+  });
+  await ctx.logOutbound(`[Sections] ${rows.map(r => r.title).join(' · ')}`, wamid);
+}
+
+// One section's dishes as cards, ten at a time.
+async function sendSectionCards(ctx: BotContext, data: BotState, name: string, page = 1, known?: { look: ShopLook; menu: Menu }, note = '') {
+  const { look, menu } = known || await menuFor(ctx.merchantId);
+  const sec = menu.sections.find(s => s.name.toLowerCase() === name.toLowerCase());
+  const items = sec ? sec.items.filter(i => !i.soldOut) : [];
+  if (!sec || !items.length) {
+    const why = sec ? `Sorry, everything in *${sec.name}* has sold out.` : 'Our menu has just changed. Here it is now:';
+    if (!menu.available.length) { await nothingToOrder(ctx, menu); return; }
+    await sendSections(ctx, data, 1, why, { look, menu });
+    return;
+  }
+  await sendItemCards(ctx, data, { look, menu }, {
+    title: sec.name || look.name, items, page, note,
+    pageId: (p) => `secp:${p}:${sec.name}`,
+    listId: `secl:${sec.name}`,
+    what: sec.name ? `section ${sec.name}` : 'all items',
+  });
+}
+
+type CardsOpts = { title: string; items: MenuItem[]; page: number; note?: string; pageId: (p: number) => string; listId: string; what: string };
+
+// Cards for some dishes (a section, the popular ones, what a search found),
+// then a small message under them: more, other sections, the basket.
+// If WhatsApp can't show the cards, the same dishes go as a list.
+async function sendItemCards(ctx: BotContext, data: BotState, known: { look: ShopLook; menu: Menu }, o: CardsOpts) {
+  const { look, menu } = known;
+  const food = look.food ?? looksLikeFood(menu);
+  if (o.items.length === 1) {
+    const note = [o.note, food ? ALLERGY_LINE : '', 'Reply *menu* to see everything.'].filter(Boolean).join('\n');
+    await askQuantity(ctx, data, sellable(o.items[0], false), true, note);
+    return;
+  }
+  const pages = Math.ceil(o.items.length / CARDS_PER_PAGE);
+  const p = Math.min(Math.max(1, Math.floor(o.page) || 1), pages);
+  const base = Math.floor(o.items.length / pages), extra = o.items.length % pages;
+  const start = (p - 1) * base + Math.min(p - 1, extra);
+  const slice = o.items.slice(start, start + base + (p <= extra ? 1 : 0));
+  const asList = () => sendMenuList(ctx, data, o.title, o.items, 1, o.listId, known);
+  try {
+    const cards = slice.map(it => ({
+      image: cardImage({ id: it.id, name: it.name, price: it.price, unit: it.unit, photo: it.photo }, look.name, look.logo),
+      text: itemCardText(it),
+      buttons: [{ id: `add:${it.id}`, title: '🛒 Add' }, { id: `info:${it.id}`, title: 'ℹ️ Details' }],
+    }));
+    const body = [o.note, `*${o.title}*${pages > 1 ? ` (${p} of ${pages})` : ''}`, 'Swipe 👉 and tap *🛒 Add*.'].filter(Boolean).join('\n');
+    const wamid = await sendCarousel(ctx.channel, ctx.customerPhone, body, cards);
+    await ctx.logOutbound(`[Cards: ${o.title}${pages > 1 ? ` ${p}/${pages}` : ''}] ${slice.map(s => s.name).join(', ')}`, wamid);
+    const photos = slice.filter(s => s.photo).length;
+    console.log(`🃏 [merchant ${ctx.merchantId}] cards for ${o.what}${pages > 1 ? ` page ${p}/${pages}` : ''} sent: ${photos} photo${photos === 1 ? '' : 's'}, ${slice.length - photos} drawn`);
+    keepFallback(wamid, `[merchant ${ctx.merchantId}] Cards for ${o.what} to ${ctx.customerPhone}`, asList);
+  } catch (e: any) {
+    console.error('❌ Menu cards failed, sending the list instead:', e.message);
+    await asList();
+    return;
+  }
+  await new Promise(r => setTimeout(r, 1200));
+  try {
+    const buttons: { id: string; title: string }[] = [];
+    if (p < pages) buttons.push({ id: o.pageId(p + 1), title: clip(`▶ Show ${base + (p + 1 <= extra ? 1 : 0)} more`, 20) });
+    const several = menu.sections.filter(s => s.items.some(i => !i.soldOut)).length > 1;
+    if (several) buttons.push({ id: 'menu:start', title: '☰ Sections' });
+    else if (!o.pageId(1).startsWith('secp:')) buttons.push({ id: 'menu:start', title: '☰ Full menu' });
+    const inBasket = data.cart.reduce((s, c) => s + c.qty, 0);
+    if (inBasket > 0) buttons.push({ id: 'menu:basket', title: `🧺 Basket (${inBasket})` });
+    if (buttons.length < 3) buttons.push({ id: o.listId, title: '📋 List view' });
+    const lines: string[] = [];
+    if (pages > 1) lines.push(`Showing ${start + 1}–${start + slice.length} of ${o.items.length}.`);
+    if (inBasket) lines.push(basketLine(data));
+    const ex = exampleText(menu).split(', ')[0];
+    lines.push(`Or just type your order${ex ? `, e.g. _${ex}_` : ''}.`);
+    const wamid = await sendButtons(ctx.channel, ctx.customerPhone, lines.join('\n'), buttons.slice(0, 3));
+    await ctx.logOutbound(`[Menu options] ${buttons.slice(0, 3).map(b => b.title).join(' · ')}`, wamid);
+  } catch (e: any) {
+    console.error('❌ Menu options failed:', e.message);
+  }
+}
+
+// The same dishes as a WhatsApp list: nine to a page, then "More".
+// listId is "secl:<section>" (a section), "poplist" or "all".
+async function sendMenuList(ctx: BotContext, data: BotState, title: string, items: MenuItem[], page: number, listId: string, known?: { look: ShopLook; menu: Menu }) {
+  const { look } = known || await menuFor(ctx.merchantId);
+  if (!items.length) { const m = known?.menu || (await menuFor(ctx.merchantId)).menu; await nothingToOrder(ctx, m); return; }
+  const PER = items.length <= 10 ? 10 : 9; // ten fit without a "More" row
+  const pages = Math.max(1, Math.ceil(items.length / PER));
+  const p = Math.min(Math.max(1, page), pages);
+  const slice = items.slice((p - 1) * PER, p * PER);
+  const sections: ListSection[] = [];
+  for (const it of slice) {
+    const sec = listId === 'all' ? (it.section || 'Menu') : title;
+    if (!sections.length || sections[sections.length - 1].title !== clip(sec, 24)) sections.push({ title: clip(sec, 24), rows: [] });
+    const marks = marksText(it.tags);
+    sections[sections.length - 1].rows.push({
+      id: `prod_${it.id}`,
+      title: clip(it.name, 24),
+      description: clip([priceLine(it.price, it.unit), marks, it.name.length > 24 ? it.name : it.description].filter(Boolean).join(' · '), 72),
+    });
+  }
+  if (p < pages) sections[sections.length - 1].rows.push({ id: `mlist:${p + 1}:${listId}`, title: '➡️ More items', description: `Page ${p + 1} of ${pages}` });
+  const wamid = await sendList(ctx.channel, ctx.customerPhone, {
+    header: pages > 1 ? clip(`${title} (${p}/${pages})`, 60) : clip(title, 60),
+    body: [basketLine(data), 'Choose what you’d like and we’ll ask how many.'].filter(Boolean).join('\n'),
+    buttonLabel: 'View items',
+    footer: 'Tap an item to add it',
+    sections,
+  });
+  await ctx.logOutbound(`[List: ${look.name} · ${title}${pages > 1 ? ` p${p}/${pages}` : ''}]`, wamid);
+}
+
+// "mlist:<page>:<what>" and the List view buttons: which dishes to list.
+async function listFor(ctx: BotContext, data: BotState, what: string, page: number) {
+  const known = await menuFor(ctx.merchantId);
+  const { menu, look } = known;
+  if (what === 'all') { await sendMenuList(ctx, data, look.name, menu.available, page, 'all', known); return; }
+  if (what === 'poplist') { await sendMenuList(ctx, data, '⭐ Popular', menu.popular, page, 'poplist', known); return; }
+  if (what.startsWith('secl:')) {
+    const name = what.slice(5);
+    const sec = menu.sections.find(s => s.name.toLowerCase() === name.toLowerCase());
+    const items = sec ? sec.items.filter(i => !i.soldOut) : [];
+    if (!items.length) { await sendSections(ctx, data, 1, 'Our menu has just changed. Here it is now:', known); return; }
+    await sendMenuList(ctx, data, sec!.name || look.name, items, page, `secl:${sec!.name}`, known);
+    return;
+  }
+  await sendBoard(ctx, data, known);
+}
+
+// ⭐ Popular: the best sellers' cards.
+async function sendPopular(ctx: BotContext, data: BotState) {
+  const known = await menuFor(ctx.merchantId);
+  if (!known.menu.popular.length) { await sendSections(ctx, data, 1, '', known); return; }
+  await sendItemCards(ctx, data, known, { title: '⭐ Popular', items: known.menu.popular, page: 1, pageId: () => 'menu:popular', listId: 'poplist', what: 'popular items' });
+}
+
+// Several things into the basket at once (a typed order, Order again),
+// never more of a counted item than is left. Returns what was added and
+// what to tell the customer.
+async function addMany(ctx: BotContext, data: BotState, lines: { item: MenuItem; qty: number }[]): Promise<{ added: string[]; notes: string[] }> {
+  const added: string[] = [], notes: string[] = [];
+  for (const { item, qty: want } of lines) {
+    if (item.soldOut) { notes.push(`Sorry, *${clip(item.name, 60)}* has sold out.`); continue; }
+    let qty = Math.max(1, Math.min(9999, want));
+    const room = await roomFor(ctx.merchantId, data, item.id);
+    if (room && qty > room.room) {
+      if (room.room <= 0) {
+        notes.push(room.inBasket > 0 ? `*${clip(item.name, 60)}*: all ${room.left} we have left are already in your basket.` : `Sorry, *${clip(item.name, 60)}* has just sold out.`);
+        continue;
+      }
+      notes.push(`*${clip(item.name, 60)}*: only ${room.left} left, so I’ve added ${room.room}.`);
+      qty = room.room;
+    }
+    addToCart(data, { product_id: item.id, name: item.name, unit: item.unit, price: item.price }, qty);
+    added.push(`${qty} × ${clip(item.name, 40)}`);
+  }
+  data.pending = null;
+  data.queue = [];
+  return { added, notes };
+}
+
+const andList = (xs: string[]) => (xs.length <= 1 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`);
+
+// A typed order: the clear lines go in the basket; for "2 biryani" the
+// customer picks which from a list.
+async function takeTypedOrder(ctx: BotContext, data: BotState, menu: Menu, lines: Line[], unknown: string[]) {
+  const clear = lines.filter(l => l.item).map(l => ({ item: l.item!, qty: l.qty ?? 1 }));
+  const unsure = lines.filter(l => !l.item && l.options.some(o => !o.soldOut));
+  const { added, notes } = await addMany(ctx, data, clear);
+  for (const u of unknown) notes.push(`I couldn’t find *${clip(u, 40)}* on our menu.`);
+  const said = [added.length ? `✅ Added ${andList(added)}.` : '', ...notes].filter(Boolean).join('\n');
+  console.log(`⌨️ [merchant ${ctx.merchantId}] typed order from customer ${ctx.customerId}: ${added.length} added, ${unsure.length} to choose, ${notes.length} note${notes.length === 1 ? '' : 's'}`);
+  if (added.length) {
+    await setState(ctx.customerId, 'CART', data);
+    await sendCartReview(ctx, data, undefined, said);
+  } else {
+    await setState(ctx.customerId, data.cart.length ? 'CART' : 'IDLE', data);
+  }
+  if (unsure.length) {
+    const sections: ListSection[] = [];
+    let left = 10;
+    for (const u of unsure) {
+      if (left <= 0) break;
+      const qty = u.qty ?? 1;
+      const rows = u.options.filter(o => !o.soldOut).slice(0, left).map(o => ({
+        id: `pick:${o.id}:${qty}`,
+        title: clip(o.name, 24),
+        description: clip([priceLine(o.price, o.unit), o.name.length > 24 ? o.name : o.description].filter(Boolean).join(' · '), 72),
+      }));
+      left -= rows.length;
+      sections.push({ title: clip(`${qty} × ${u.phrase}`, 24), rows });
+    }
+    const which = unsure.length === 1 ? `Which *${clip(unsure[0].phrase, 40)}* would you like?` : 'Which ones would you like?';
+    const body = [added.length ? '' : said, which].filter(Boolean).join('\n\n');
+    const wamid = await sendList(ctx.channel, ctx.customerPhone, {
+      header: 'Which one?', body, buttonLabel: 'Choose', footer: 'Tap one to add it', sections,
+    });
+    await ctx.logOutbound(`[Which one?] ${unsure.map(u => u.phrase).join(', ')}`, wamid);
+    return;
+  }
+  if (!added.length) {
+    const text = `${said}\n\nReply *menu* to see what we have.`;
+    await ctx.logOutbound(text, await sendText(ctx.channel, ctx.customerPhone, text));
+  }
+}
+
+// "biryani", "do you have lassi?": that dish, or the dishes it could be.
+async function showSearch(ctx: BotContext, data: BotState, known: { look: ShopLook; menu: Menu }, phrase: string, items: MenuItem[]) {
+  const live = items.filter(i => !i.soldOut);
+  if (!live.length) {
+    const text = `Sorry, *${clip(items[0]?.name || phrase, 60)}* has sold out. Reply *menu* to see what we have.`;
+    await ctx.logOutbound(text, await sendText(ctx.channel, ctx.customerPhone, text));
+    return;
+  }
+  await sendItemCards(ctx, data, known, {
+    title: live.length === 1 ? live[0].name : `“${clip(phrase, 30)}”`, items: live, page: 1,
+    pageId: () => 'menu:start', listId: 'all', what: `a search for "${clip(phrase, 30)}"`,
+  });
+}
+
+// 🔁 Order again: the customer's last order, into the basket.
+async function orderAgain(ctx: BotContext, data: BotState) {
+  const known = await menuFor(ctx.merchantId);
+  const last = await lastOrder(ctx.merchantId, ctx.customerId, known.menu);
+  if (!last || !last.lines.length) {
+    await sendSections(ctx, data, 1, last ? 'Sorry, nothing from your last order is available right now.' : 'We couldn’t find an earlier order. Choose what you’d like:', known);
+    return;
+  }
+  const { added, notes } = await addMany(ctx, data, last.lines);
+  if (last.gone.length) notes.push(`Not available now: ${andList(last.gone.slice(0, 5).map(g => clip(g, 40)))}${last.gone.length > 5 ? ' and more' : ''}.`);
+  if (!added.length) {
+    await setState(ctx.customerId, data.cart.length ? 'CART' : 'IDLE', data);
+    await sendSections(ctx, data, 1, notes.join('\n'), known);
+    return;
+  }
+  const when = last.at ? ` from ${last.at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'Europe/London' })}` : '';
+  console.log(`🔁 [merchant ${ctx.merchantId}] customer ${ctx.customerId} ordered again (${added.length} line${added.length === 1 ? '' : 's'})`);
+  await setState(ctx.customerId, 'CART', data);
+  await sendCartReview(ctx, data, undefined, [`🔁 Your last order${when}, ready to go again.`, ...notes].join('\n'));
+}
+
+// A message the customer typed, read against the menu. true = handled.
+async function typed(ctx: BotContext, data: BotState, text: string): Promise<boolean> {
+  const known = await menuFor(ctx.merchantId);
+  if (!known.menu.v16) return false;
+  const p = parseOrder(text, known.menu);
+  if (p.kind === 'order') { await takeTypedOrder(ctx, data, known.menu, p.lines, p.unknown); return true; }
+  if (p.kind === 'none') return false;
+  // whatever was being asked ("How many?") gives way to what they typed
+  data.pending = null;
+  data.queue = [];
+  await setState(ctx.customerId, data.cart.length ? 'CART' : 'IDLE', data);
+  if (p.kind === 'search') await showSearch(ctx, data, known, p.phrase, p.items);
+  else await sendSectionCards(ctx, data, p.section.name, 1, known);
+  return true;
+}
+
+// ℹ️ Details (and a pick from a list): the dish with its photo, and in
+// the new menu its description, marks and the allergy note.
+async function showDetails(ctx: BotContext, data: BotState, id: number) {
+  if (newMenuWanted()) {
+    const known = await menuFor(ctx.merchantId);
+    if (known.menu.v16) {
+      const it = known.menu.items.find(i => i.id === id);
+      if (!it) { await itemGone(ctx); return; }
+      const food = known.look.food ?? looksLikeFood(known.menu);
+      await askQuantity(ctx, data, sellable(it), true, food ? ALLERGY_LINE : '');
+      return;
+    }
+  }
+  const item = await findItem(ctx.merchantId, id);
+  if (!item) await itemGone(ctx);
+  else await askQuantity(ctx, data, item, true);
+}
+
+// "hi", "menu please", "can I see the menu": nothing but asking for it.
+const ASKING = new Set(('hi hii hiii hello hey heya hiya yo namaste namaskar menu order start catalog catalogue good morning ' +
+  'afternoon evening please pls plz there again show me send your the full price list can i see a have look at our you').split(' '));
+function justAsking(text: string) {
+  const ws = text.toLowerCase().replace(/[^a-z\s]/g, ' ').split(/\s+/).filter(Boolean);
+  return ws.length > 0 && ws.every(w => ASKING.has(w) || /^hi+$/.test(w) || /^he+y+$/.test(w));
 }
 
 // A tap on a card may arrive as an interactive button_reply (the usual
@@ -1360,9 +1897,25 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
         return true;
       }
       if (rowId.startsWith('prod_')) {
-        const item = await findItem(ctx.merchantId, Number(rowId.slice(5)));
-        if (!item) await itemGone(ctx);
-        else await askQuantity(ctx, data, item, true);
+        await showDetails(ctx, data, Number(rowId.slice(5)));
+        return true;
+      }
+      // ── the new menu's lists: sections, popular, more items, "which one?" ──
+      if (rowId.startsWith('sec:')) { await sendSectionCards(ctx, data, rowId.slice(4)); return true; }
+      if (rowId.startsWith('secs:')) { await sendSections(ctx, data, Number(rowId.slice(5)) || 1); return true; }
+      if (rowId === 'popular') { await sendPopular(ctx, data); return true; }
+      if (rowId.startsWith('mlist:')) {
+        const [, pg, ...what] = rowId.split(':');
+        await listFor(ctx, data, what.join(':'), Number(pg) || 1);
+        return true;
+      }
+      if (rowId.startsWith('pick:')) {
+        const [, pid, n] = rowId.split(':');
+        const qty = Number(n);
+        const item = await findItem(ctx.merchantId, Number(pid));
+        if (!item) { await itemGone(ctx); return true; }
+        if (!Number.isInteger(qty) || qty < 1 || qty > 9999) return true;
+        await addCounted(ctx, data, { product_id: item.id, name: item.name, unit: item.unit, price: item.price }, qty);
         return true;
       }
       return true;
@@ -1372,10 +1925,14 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
       const btnId: string = message.interactive.button_reply?.id || '';
 
       // ── On a card: 🛒 Add, or ℹ️ Details (the same, with the photo) ──
-      if (btnId.startsWith('add:') || btnId.startsWith('info:')) {
-        const item = await findItem(ctx.merchantId, Number(btnId.slice(btnId.indexOf(':') + 1)));
+      if (btnId.startsWith('info:')) {
+        await showDetails(ctx, data, Number(btnId.slice(5)));
+        return true;
+      }
+      if (btnId.startsWith('add:')) {
+        const item = await findItem(ctx.merchantId, Number(btnId.slice(4)));
         if (!item) await itemGone(ctx);
-        else await askQuantity(ctx, data, item, btnId.startsWith('info:'));
+        else await askQuantity(ctx, data, item, false);
         return true;
       }
 
@@ -1395,9 +1952,22 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
         return true;
       }
 
+      // ── The board's buttons, and those under a section's cards (new menu) ──
+      if (btnId === 'menu:start') { await sendSections(ctx, data); return true; }
+      if (btnId === 'menu:popular') { await sendPopular(ctx, data); return true; }
+      if (btnId === 'menu:again') { await orderAgain(ctx, data); return true; }
+      if (btnId.startsWith('secp:')) {
+        const m = btnId.match(/^secp:(\d+):([\s\S]*)$/);
+        if (m) await sendSectionCards(ctx, data, m[2], Number(m[1]) || 1);
+        return true;
+      }
+      if (btnId.startsWith('secl:') || btnId === 'poplist') { await listFor(ctx, data, btnId, 1); return true; }
+
       // ── Under the cards: the same menu as a list, the basket, next page ──
       if (btnId === 'menu:list') {
-        await sendCatalog(ctx, 1, false);
+        const known = newMenuWanted() ? await menuFor(ctx.merchantId) : null;
+        if (known?.menu.v16) await listFor(ctx, data, 'all', 1);
+        else await sendCatalog(ctx, 1, false);
         return true;
       }
       if (btnId === 'menu:basket') {
@@ -1419,7 +1989,7 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
         data.pending = null;
         data.queue = [];
         await setState(ctx.customerId, 'CART', data);
-        await sendMenu(ctx, data);
+        await sendMoreMenu(ctx, data);
         return true;
       }
       if (btnId === 'cart_confirm') {
@@ -1490,6 +2060,14 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
     const wantsMenu = GREETING.test(text) && !/\d/.test(text);
 
     if (state === 'QTY_WAIT' && data.pending && !wantsMenu) {
+      // "2", "two", "x3": that many of it
+      const q = quantityOnly(text);
+      if (q) {
+        await addCounted(ctx, data, data.pending, q);
+        return true;
+      }
+      // A whole order, or another dish, typed instead (new menu)
+      if (newMenuWanted() && /[a-z]{3,}/i.test(text) && await typed(ctx, data, text)) return true;
       const qty = parseInt(text.replace(/\D/g, ''), 10);
       if (!qty || qty < 1 || qty > 9999) {
         const ask = `Sorry — please tap a number, or reply with one, for *${data.pending.name}*, e.g. *2*`;
@@ -1507,6 +2085,9 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
       await takeAddress(ctx, data, text);
       return true;
     }
+
+    // An order, a dish or a section, typed (new menu): "2 samosa, 1 lassi"
+    if (newMenuWanted() && !justAsking(text) && await typed(ctx, data, text)) return true;
 
     if (GREETING.test(text)) {
       // State first: a one-product shop's menu is a quantity question,
