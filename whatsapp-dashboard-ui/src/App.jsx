@@ -23,6 +23,7 @@ import { io } from 'socket.io-client';
 import Landing from './Landing';
 import ShopSetup from './ShopSetup';
 import { useBilling, BillingBanner, PlanCard, ReadOnlyNotice, AdminPage, AdminIcon } from './Billing';
+import { MenuPreview, MarkChips, MarkBadges, SECTION_IDEAS, MENU_CSS } from './MenuStudio';
 // Insights and the Admin feature switches load only when opened
 const Insights = lazy(() => import('./Insights').then(m => ({ default: m.Insights })));
 const FeaturesAdmin = lazy(() => import('./Features').then(m => ({ default: m.FeaturesAdmin })));
@@ -1853,7 +1854,8 @@ function Dashboard({ token, merchant, onLogout }) {
   const [reply, setReply] = useState('');
   const [sending, setSending] = useState(false);
 
-  const [pForm, setPForm] = useState({ name: '', unit: '', price: '', stock: '' });
+  const [pForm, setPForm] = useState({ name: '', unit: '', price: '', stock: '', section: '', description: '', tags: [] });
+  const [secEdit, setSecEdit] = useState(null); // renaming a section: { from, to, busy, err }
   const [vFor, setVFor] = useState(null);
   const [vForm, setVForm] = useState({ name: '', unit: '', price: '', stock: '' });
   // ✏️ Edit: the item open for editing, its form, and how saving went
@@ -2037,14 +2039,24 @@ function Dashboard({ token, merchant, onLogout }) {
 
   // "In stock" left empty = not counted
   const withStock = (body, stock) => (stockOn && stock !== '' ? { ...body, stock_qty: Number(stock) } : body);
+  // The new menu's fields (migrate_v16): only when there's something in them
+  const withMenu = (body, f) => {
+    if (!menuOn) return body;
+    const out = { ...body };
+    if (f.section.trim()) out.section = f.section.trim();
+    if (f.description.trim()) out.description = f.description.trim();
+    if (f.tags.length) out.tags = f.tags;
+    return out;
+  };
   const addProduct = async () => {
     if (!pForm.name.trim() || !pForm.price) return;
     try {
       const r = await authFetch(`${API}/api/products`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(withStock({ name: pForm.name, unit: pForm.unit || 'pc', price: Number(pForm.price) }, pForm.stock)),
+        body: JSON.stringify(withMenu(withStock({ name: pForm.name, unit: pForm.unit || 'pc', price: Number(pForm.price) }, pForm.stock), pForm)),
       });
-      if (r.ok) { setPForm({ name: '', unit: '', price: '', stock: '' }); loadProducts(); }
+      // the section stays, for the next item of the same section
+      if (r.ok) { setPForm(f => ({ name: '', unit: '', price: '', stock: '', section: f.section, description: '', tags: [] })); loadProducts(); }
     } catch {}
   };
   const addVariant = async (pid) => {
@@ -2063,8 +2075,9 @@ function Dashboard({ token, merchant, onLogout }) {
     const f = {
       name: p.name, unit: p.unit || '', price: Number(p.price || 0).toFixed(2),
       stock: isCounted(p) ? String(p.stock_qty) : '', warn: p.low_stock_at === null || p.low_stock_at === undefined ? '' : String(p.low_stock_at),
+      section: p.section || '', description: p.description || '', tags: Array.isArray(p.tags) ? [...p.tags] : [],
     };
-    setEErr(''); setEditId(p.id); setEForm({ ...f, group, orig: f });
+    setEErr(''); setEditId(p.id); setEForm({ ...f, group, top: !p.parent_id, orig: f });
   };
   const saveEdit = async () => {
     const f = eForm; if (!f || eBusy) return;
@@ -2081,6 +2094,11 @@ function Dashboard({ token, merchant, onLogout }) {
       if (price.toFixed(2) !== f.orig.price) body.price = price;
       if (stockOn && f.stock !== f.orig.stock) body.stock_qty = f.stock === '' ? null : Number(f.stock);
       if (stockOn && f.warn !== f.orig.warn) body.low_stock_at = f.warn === '' ? null : Number(f.warn);
+    }
+    if (menuOn) {
+      if (f.top && f.section.trim() !== f.orig.section) body.section = f.section.trim();
+      if (f.description.trim() !== f.orig.description) body.description = f.description.trim();
+      if (f.tags.join(',') !== f.orig.tags.join(',')) body.tags = f.tags;
     }
     if (!Object.keys(body).length) { setEditId(null); return; }
     setEErr(''); setEBusy(true);
@@ -2104,9 +2122,36 @@ function Dashboard({ token, merchant, onLogout }) {
   const delProduct = async (id) => {
     try { await authFetch(`${API}/api/products/${id}`, { method: 'DELETE' }); loadProducts(); } catch {}
   };
-  const move = (list, i, d) => {
+  // The arrows: the whole new order in one go (an older server, without
+  // /reorder, gets the two items swapped as before).
+  const reorder = async (ids, fallback) => {
+    try {
+      const r = await authFetch(`${API}/api/products/reorder`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }) });
+      if (r.status === 404 && fallback) { fallback(); return; }
+      loadProducts();
+    } catch {}
+  };
+  // list: what the arrows move within; all: everything in that list's order
+  const move = (list, i, d, all = list) => {
     const a = list[i], b = list[i + d]; if (!a || !b) return;
-    patchProduct(a.id, { sort_order: b.sort_order }); patchProduct(b.id, { sort_order: a.sort_order });
+    const ids = all.map(x => x.id);
+    const ia = ids.indexOf(a.id), ib = ids.indexOf(b.id);
+    ids[ia] = b.id; ids[ib] = a.id;
+    reorder(ids, () => { patchProduct(a.id, { sort_order: b.sort_order }); patchProduct(b.id, { sort_order: a.sort_order }); });
+  };
+  const renameSection = async () => {
+    const e = secEdit; if (!e || e.busy) return;
+    const to = e.to.trim();
+    if (to === e.from) { setSecEdit(null); return; }
+    setSecEdit({ ...e, busy: true, err: '' });
+    try {
+      const r = await authFetch(`${API}/api/menu-sections`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from: e.from, to }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) { setSecEdit({ ...e, busy: false, err: d.error || 'That wasn’t saved. Please try again.' }); return; }
+      setSecEdit(null); loadProducts();
+    } catch (x) {
+      if (x.message !== 'unauthorized') setSecEdit({ ...e, busy: false, err: 'Cannot reach Yanvio right now. Please try again.' });
+    }
   };
 
   const CLOUD = import.meta.env.VITE_CLOUDINARY_CLOUD;
@@ -2146,6 +2191,8 @@ function Dashboard({ token, merchant, onLogout }) {
   // Counting needs the server's migrate_v15; until then the list has no stock.
   // (A shop with no products yet is offered it: an older server just ignores it.)
   const stockOn = products.length === 0 || 'stock_qty' in products[0];
+  // Sections, descriptions and marks need migrate_v16 (same idea).
+  const menuOn = products.length === 0 || 'section' in products[0];
   // Everything a customer can buy, named as WhatsApp names it, and those
   // listed in WhatsApp that are running low or out.
   const sellables = useMemo(() => {
@@ -2409,7 +2456,7 @@ function Dashboard({ token, merchant, onLogout }) {
             const setE = (k) => (e) => setEForm(f => ({ ...f, [k]: k === 'stock' || k === 'warn' ? digits(e.target.value)
               : k === 'price' ? e.target.value.replace(/[^\d.]/g, '') : e.target.value }));
             const editPanel = (opt) => eForm && (
-              <div className={`pedit${opt ? ' opt' : ''}`} onKeyDown={e => { if (e.key === 'Enter') saveEdit(); if (e.key === 'Escape') setEditId(null); }}>
+              <div className={`pedit${opt ? ' opt' : ''}`} onKeyDown={e => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') saveEdit(); if (e.key === 'Escape') setEditId(null); }}>
                 <div className="pedit-row">
                   <label style={{ flex: '2 1 190px' }}>{opt ? 'Option name' : 'Name'}
                     <input className="inp" autoFocus maxLength={120} value={eForm.name} onChange={setE('name')} />
@@ -2426,6 +2473,29 @@ function Dashboard({ token, merchant, onLogout }) {
                     </>}
                   </>}
                 </div>
+                {menuOn && (
+                  <div className="pedit-row" style={{ marginTop: 10 }}>
+                    {eForm.top && (
+                      <label style={{ flex: '1 1 170px' }}>Section
+                        <input className="inp" maxLength={40} value={eForm.section} onChange={setE('section')} list="yv-sections" placeholder="e.g. Starters" />
+                        <span className="mono" style={{ fontSize: 11, fontWeight: 400, color: eForm.section.length > 24 ? 'var(--ember)' : 'var(--faint)' }}>
+                          {eForm.section.length}/24 shown in WhatsApp
+                        </span>
+                      </label>
+                    )}
+                    <label style={{ flex: '3 1 260px' }}>Description
+                      <input className="inp" maxLength={160} value={eForm.description} onChange={setE('description')}
+                        placeholder={opt ? 'Leave empty to use the product’s' : 'e.g. Crisp pastry, spiced potato & peas'} />
+                      <span className="mono" style={{ fontSize: 11, fontWeight: 400, color: eForm.description.length > 90 ? 'var(--amber)' : 'var(--faint)' }}>
+                        {eForm.description.length}/160 · the first 60 or so show on the board
+                      </span>
+                    </label>
+                    <div style={{ flex: '1 1 100%', display: 'grid', gap: 5 }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--muted)' }}>Marks{opt ? ' (leave all off to use the product’s)' : ''}</span>
+                      <MarkChips value={eForm.tags} onChange={(tags) => setEForm(f => ({ ...f, tags }))} />
+                    </div>
+                  </div>
+                )}
                 {!eForm.group && stockOn && (
                   <div className="pedit-note">
                     Type how many you have, and each order takes them off; cancelling an order puts them back.
@@ -2433,7 +2503,7 @@ function Dashboard({ token, merchant, onLogout }) {
                     Leave “In stock” empty to stop counting.
                   </div>
                 )}
-                {eForm.group && <div className="pedit-note">Each option has its own price and stock: use ✏️ on the option.</div>}
+                {eForm.group && <div className="pedit-note">Each option has its own price and stock: use ✏️ on the option.{menuOn ? ' The section, description and marks here are for all of them.' : ''}</div>}
                 {eErr && <div className="pedit-err" role="alert">{eErr}</div>}
                 <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
                   <button className="btn" style={{ padding: '8px 16px', fontSize: 13 }} onClick={saveEdit} disabled={eBusy}>{eBusy ? 'Saving…' : 'Save'}</button>
@@ -2441,6 +2511,32 @@ function Dashboard({ token, merchant, onLogout }) {
                 </div>
               </div>
             );
+            // The list by section (new menu), in the order customers see
+            // them: each section where its first item is, "no section" last.
+            const named = menuOn && tops.some(t => (t.section || '').trim());
+            const groups = [];
+            if (named) {
+              const by = new Map();
+              for (const t of tops) {
+                const raw = (t.section || '').trim(), key = raw.toLowerCase();
+                if (!by.has(key)) { const g = { key, name: raw, items: [] }; by.set(key, g); groups.push(g); }
+                by.get(key).items.push(t);
+              }
+              const none = groups.findIndex(g => g.key === '');
+              if (none >= 0) groups.push(groups.splice(none, 1)[0]);
+            } else groups.push({ key: '', name: '', items: tops });
+            const flat = groups.flatMap(g => g.items);
+            const namedCount = groups.filter(g => g.key !== '').length;
+            const moveGroup = (gi, d) => {
+              const a = groups[gi], b = groups[gi + d];
+              if (!a || !b || !a.key || !b.key) return;
+              const gs = [...groups]; gs[gi] = b; gs[gi + d] = a;
+              reorder(gs.flatMap(g => g.items).map(x => x.id), null);
+            };
+            const sectionNames = [...new Set([...groups.filter(g => g.name).map(g => g.name), ...SECTION_IDEAS])];
+            // anything that changes what customers see redraws the preview
+            const pvVersion = products.map(x => [x.id, x.parent_id, x.name, x.unit, x.price, x.active, x.image_url, x.stock_qty, x.low_stock_at,
+              x.sort_order, x.section, x.description, (x.tags || []).join(',')].join('|')).join(';');
             const page1 = entries.slice(0, 9);
             const pages = Math.max(1, Math.ceil(entries.length / 9));
             const secs = [];
@@ -2452,6 +2548,8 @@ function Dashboard({ token, merchant, onLogout }) {
 
             return (
               <div className="studio">
+                <style>{MENU_CSS}</style>
+                <datalist id="yv-sections">{sectionNames.map(n => <option key={n} value={n} />)}</datalist>
                 <div>
                   {stockAlerts.length > 0 && (() => {
                     const out = stockAlerts.filter(x => stockState(x.p) === 'out'), low = stockAlerts.filter(x => stockState(x.p) === 'low');
@@ -2483,8 +2581,22 @@ function Dashboard({ token, merchant, onLogout }) {
                         <input className="inp mono" style={{ flex: '0 1 120px', width: 'auto', alignSelf: 'flex-start' }} inputMode="numeric" value={pForm.stock}
                           onChange={e => setPForm(f => ({ ...f, stock: digits(e.target.value) }))} placeholder="In stock" title="How many you have. Leave empty if you don’t count it." aria-label="In stock (optional)" />
                       )}
-                      <button className="btn" style={{ alignSelf: 'flex-start' }} onClick={addProduct}>Add</button>
+                      {!menuOn && <button className="btn" style={{ alignSelf: 'flex-start' }} onClick={addProduct}>Add</button>}
                     </div>
+                    {menuOn && (
+                      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 9, marginTop: 10 }}>
+                        <div style={{ display: 'flex', gap: 9, flexWrap: 'wrap' }}>
+                          <input className="inp" style={{ flex: '1 1 160px', width: 'auto', minWidth: 0 }} maxLength={40} value={pForm.section} list="yv-sections"
+                            onChange={e => setPForm(f => ({ ...f, section: e.target.value }))} placeholder="Section (e.g. Starters)" aria-label="Section (optional)" />
+                          <input className="inp" style={{ flex: '3 1 260px', width: 'auto', minWidth: 0 }} maxLength={160} value={pForm.description}
+                            onChange={e => setPForm(f => ({ ...f, description: e.target.value }))} placeholder="A short description (optional)" aria-label="Description (optional)" />
+                        </div>
+                        <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <MarkChips value={pForm.tags} onChange={(tags) => setPForm(f => ({ ...f, tags }))} />
+                          <button className="btn" style={{ marginLeft: 'auto' }} onClick={addProduct}>Add</button>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {tops.length === 0 && (
@@ -2496,14 +2608,43 @@ function Dashboard({ token, merchant, onLogout }) {
                   )}
 
                   <div style={{ display: 'grid', gap: 12 }}>
-                    {tops.map((p, ti) => {
+                    {groups.map((g, gi) => [
+                      named && (
+                        <div className="psec" key={`sec-${g.key}`}>
+                          {secEdit && secEdit.from === g.name && g.name ? (
+                            <div className="psec-edit">
+                              <input className="inp" autoFocus maxLength={40} value={secEdit.to} aria-label="Section name"
+                                onChange={e => setSecEdit(x => ({ ...x, to: e.target.value }))}
+                                onKeyDown={e => { if (e.key === 'Enter') renameSection(); if (e.key === 'Escape') setSecEdit(null); }} />
+                              <button className="btn" style={{ padding: '7px 14px', fontSize: 13 }} onClick={renameSection} disabled={secEdit.busy}>{secEdit.busy ? 'Saving…' : 'Rename'}</button>
+                              <button className="chip" onClick={() => setSecEdit(null)}>Cancel</button>
+                              {secEdit.err && <span className="pedit-err" role="alert" style={{ marginTop: 0 }}>{secEdit.err}</span>}
+                            </div>
+                          ) : (<>
+                            <h3>{g.name || 'No section'}</h3>
+                            <span className="n">{g.items.length} item{g.items.length === 1 ? '' : 's'}{!g.name ? ' · shown as “Other”' : ''}</span>
+                            <div className="acts">
+                              {g.name && (
+                                <button className="iconbtn" title="Rename this section" aria-label={`Rename the section ${g.name}`}
+                                  onClick={() => setSecEdit({ from: g.name, to: g.name, busy: false, err: '' })}><Pencil size={13} /></button>
+                              )}
+                              {g.name && <>
+                                <button className="iconbtn" title="Move this section up" aria-label={`Move ${g.name} up`} disabled={gi === 0} onClick={() => moveGroup(gi, -1)}><ArrowUp size={13} /></button>
+                                <button className="iconbtn" title="Move this section down" aria-label={`Move ${g.name} down`} disabled={gi >= namedCount - 1} onClick={() => moveGroup(gi, 1)}><ArrowDown size={13} /></button>
+                              </>}
+                            </div>
+                          </>)}
+                        </div>
+                      ),
+                      ...g.items.map((p, ti) => {
                       const ks = kids(p.id);
+                      const list = g.items;
                       return (
                         <div key={p.id} className="pcard lift" style={{ animationDelay: `${Math.min(ti, 8) * 25}ms`, opacity: p.active ? 1 : .55 }}>
                           <div className="prow">
                             <div style={{ display: 'grid', gap: 1 }}>
-                              <button className="iconbtn" style={{ width: 24, height: 19, border: 'none' }} onClick={() => move(tops, ti, -1)} disabled={ti === 0}><ArrowUp size={13} /></button>
-                              <button className="iconbtn" style={{ width: 24, height: 19, border: 'none' }} onClick={() => move(tops, ti, 1)} disabled={ti === tops.length - 1}><ArrowDown size={13} /></button>
+                              <button className="iconbtn" style={{ width: 24, height: 19, border: 'none' }} onClick={() => move(list, ti, -1, flat)} disabled={ti === 0} aria-label={`Move ${p.name} up`}><ArrowUp size={13} /></button>
+                              <button className="iconbtn" style={{ width: 24, height: 19, border: 'none' }} onClick={() => move(list, ti, 1, flat)} disabled={ti === list.length - 1} aria-label={`Move ${p.name} down`}><ArrowDown size={13} /></button>
                             </div>
                             <Thumb p={p} s={64} />
                             <div className="pinfo">
@@ -2511,6 +2652,8 @@ function Dashboard({ token, merchant, onLogout }) {
                                 <span className="pname dsp">{p.name}</span>
                                 {ks.length > 0 && <span className="badge-grp">{ks.length} OPTIONS</span>}
                               </div>
+                              {menuOn && p.description && <div className="pdesc">{p.description}</div>}
+                              {menuOn && <MarkBadges tags={p.tags} />}
                               {ks.length
                                 ? <div className="pmeta" style={{ marginTop: 4 }}>Customers pick one option</div>
                                 : <><div className="pprice mono">{gbp(p.price)}</div><div className="pmeta">per {p.unit}</div><StockLine p={p} /></>}
@@ -2543,13 +2686,15 @@ function Dashboard({ token, merchant, onLogout }) {
                           {ks.map((k, ki) => (<div key={k.id}>
                             <div className="vrow" style={{ opacity: k.active ? 1 : .5 }}>
                               <div style={{ display: 'grid', gap: 1 }}>
-                                <button className="iconbtn" style={{ width: 21, height: 16, border: 'none' }} onClick={() => move(ks, ki, -1)} disabled={ki === 0}><ArrowUp size={11} /></button>
-                                <button className="iconbtn" style={{ width: 21, height: 16, border: 'none' }} onClick={() => move(ks, ki, 1)} disabled={ki === ks.length - 1}><ArrowDown size={11} /></button>
+                                <button className="iconbtn" style={{ width: 21, height: 16, border: 'none' }} onClick={() => move(ks, ki, -1)} disabled={ki === 0} aria-label={`Move ${k.name} up`}><ArrowUp size={11} /></button>
+                                <button className="iconbtn" style={{ width: 21, height: 16, border: 'none' }} onClick={() => move(ks, ki, 1)} disabled={ki === ks.length - 1} aria-label={`Move ${k.name} down`}><ArrowDown size={11} /></button>
                               </div>
                               <Thumb p={k} s={40} />
                               <div className="pinfo">
                                 <div style={{ fontSize: 14, fontWeight: 600, overflowWrap: 'anywhere' }}>{k.name}</div>
                                 <div className="mono" style={{ fontSize: 12.5, color: 'var(--muted)' }}>{gbp(k.price)} · {k.unit}</div>
+                                {menuOn && k.description && <div className="pdesc">{k.description}</div>}
+                                {menuOn && <MarkBadges tags={k.tags} />}
                                 <StockLine p={k} />
                               </div>
                               <div className="pacts">
@@ -2589,11 +2734,12 @@ function Dashboard({ token, merchant, onLogout }) {
                           </div>
                         </div>
                       );
-                    })}
+                    })])}
                   </div>
                 </div>
 
-                {/* live customer preview */}
+                {/* live customer preview: the menu board (new menu), or the list as before */}
+                {(() => { const oldPreview = (
                 <div className="wapv lift">
                   <div className="bar">
                     <MessagesSquare size={15} />
@@ -2634,6 +2780,8 @@ function Dashboard({ token, merchant, onLogout }) {
                     Names longer than 24 characters are cut off by WhatsApp. Hidden and sold-out items, and empty groups, never appear.
                   </div>
                 </div>
+                );
+                return menuOn ? <MenuPreview api={API} authFetch={authFetch} biz={biz} version={pvVersion} fallback={oldPreview} /> : oldPreview; })()}
               </div>
             );
           })()}
