@@ -24,6 +24,7 @@ import { handleIncomingMessage, pauseBot, sendFallbackFor, keepFallback, boardIn
 import { boardRoute, drawBoard, boardProblem, drawingProblem } from './board';
 import { parseTags, tagsText, SECTION_MAX, DESCRIPTION_MAX, notMigrated as v16Missing, shopLook, loadMenu, looksLikeFood } from './menu';
 import { MENU_COLOURS, colourFromLogo, colourFromName } from './logoColour';
+import { contactSubmit, contactAdminRouter, contactStartup } from './contact';
 import { receiptRoute, ensureReceiptToken, receiptUrl, vatLinesOf, vatNumberFrom, formatVatNumber, addressFrom } from './receipt';
 import { cardRoute, drawnCardsProblem, logoPng } from './cards';
 import { handlePartnerAdded, handleAccountUpdateOther, onboardingConfigProblems } from './onboarding';
@@ -570,6 +571,8 @@ app.post('/webhook/stripe', async (req: Request, res: Response) => {
 // ─────────────────────────────────────────────────────────────
 app.post('/webhook/billing', billingWebhook);
 app.get('/public/plans', publicPlans);
+// The website's Contact page (contact.ts): kept, then emailed to the team.
+app.post('/public/contact', contactSubmit);
 
 // ─────────────────────────────────────────────────────────────
 // AUTH (public) + PROTECTION for everything below
@@ -581,6 +584,7 @@ app.use('/api', requireAuth);
 app.use('/api', billingGuard);
 app.use('/api/billing', billingRouter);
 app.use('/api/admin/features', featuresAdminRouter);
+app.use('/api/admin/enquiries', contactAdminRouter);
 app.use('/api/admin', adminRouter);
 // Insights (insights.ts): each part only for shops it's switched on for
 app.use('/api/insights', insightsRouter);
@@ -1567,4 +1571,5 @@ server.listen(PORT, async () => {
   if (process.env.MENU_BOARD === 'off') console.warn('⚠️  MENU_BOARD=off: customers get the menu cards as before, not the board.');
   await testDbConnection();
   await billingStartup();
+  contactStartup();
 });
