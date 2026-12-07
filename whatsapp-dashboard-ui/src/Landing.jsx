@@ -839,7 +839,7 @@ function PrivacyPage() {
     <section className="sec" style={{ maxWidth: 780 }}>
       <div style={{ background: 'var(--amber-soft)', border: '1px solid #F3E2C0', borderRadius: 12,
         padding: '13px 16px', fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.6, marginBottom: 30 }}>
-        <b style={{ color: 'var(--ink)' }}>Last updated:</b> 15 September 2026 &nbsp;·&nbsp;
+        <b style={{ color: 'var(--ink)' }}>Last updated:</b> 6 December 2026 &nbsp;·&nbsp;
         <b style={{ color: 'var(--ink)' }}>Data controller:</b> YANVIO LTD, company number 17382620
       </div>
 
@@ -874,6 +874,7 @@ function PrivacyPage() {
             <Row a="Customer contact" b="The customer’s WhatsApp number and the profile name WhatsApp provides." />
             <Row a="Messages" b="The content of messages exchanged between a customer and the merchant’s WhatsApp number, so the merchant can see the conversation." />
             <Row a="Orders" b="Items ordered, quantities, totals, payment status and order history." />
+            <Row a="Website enquiries" b="The name, phone number, email address and message you send us through our Contact page." />
             <Row a="Technical" b="Server logs, IP addresses and timestamps, kept for security and troubleshooting." />
           </tbody>
         </table>
@@ -888,6 +889,7 @@ function PrivacyPage() {
             <Row a="Providing the service" b="Performance of a contract — we cannot deliver orders or take payments without this data." />
             <Row a="Sending order updates" b="Performance of a contract, and the merchant’s own lawful basis for contacting their customer." />
             <Row a="Merchant sign-in codes" b="Performance of a contract, and our legitimate interest in keeping accounts secure." />
+            <Row a="Answering enquiries" b="Our legitimate interest in replying to people who contact us, and steps you ask us to take before you sign up." />
             <Row a="Security, fraud prevention, troubleshooting" b="Our legitimate interests in operating a safe and reliable service." />
             <Row a="Legal and accounting records" b="Compliance with a legal obligation." />
           </tbody>
@@ -906,6 +908,7 @@ function PrivacyPage() {
             <Row a="Aiven" b="Hosts the database." />
             <Row a="Cloudinary" b="Stores product photographs uploaded by merchants." />
             <Row a="IONOS" b="Hosts the website." />
+            <Row a="Email services" b="Deliver the messages you send through our Contact page to our inbox." />
           </tbody>
         </table>
         <br />
@@ -923,7 +926,8 @@ function PrivacyPage() {
         We keep merchant account records for as long as the account is open, and for up to six
         years afterwards where we need them for tax and accounting purposes. Messages and order
         records are kept while the merchant’s account is active, and are deleted when the merchant
-        deletes them or closes their account. Server logs are kept for a short period for security
+        deletes them or closes their account. Messages sent through our Contact page are kept for up
+        to two years, then deleted. Server logs are kept for a short period for security
         purposes. A merchant may ask us to delete their data at any time.
       </S>
 
@@ -971,27 +975,123 @@ function PrivacyPage() {
   );
 }
 
-function ContactPage() {
-  const [f, setF] = useState({ name: '', phone: '', email: '', msg: '' });
-  const send = () => {
-    const body = `Name: ${f.name}%0D%0APhone: ${f.phone}%0D%0AEmail: ${f.email}%0D%0A%0D%0A${f.msg}`;
-    window.location.href = `mailto:info@yanvio.com?subject=Enquiry from ${encodeURIComponent(f.name || 'the Yanvio site')}&body=${body}`;
+// The Contact page. Send posts the message to Yanvio's server, which
+// keeps it and emails it to the team (contact.ts); the visitor's own
+// email app isn't needed. A hidden field and the time spent on the page
+// keep robots out.
+const CONTACT_FIELDS = ['name', 'phone', 'email', 'message'];
+const TEAM_EMAIL = 'info@yanvio.com';
+function ContactPage({ go }) {
+  const empty = { name: '', phone: '', email: '', message: '', company_website: '' };
+  const [f, setF] = useState(empty);
+  const [errs, setErrs] = useState({});
+  const [state, setState] = useState({ step: 'form', error: '' }); // form · sending · sent
+  const opened = useRef(Date.now());
+  const refs = { name: useRef(null), phone: useRef(null), email: useRef(null), message: useRef(null) };
+  const sentRef = useRef(null);
+  // the thank-you takes the focus, so screen readers read it and phones show it
+  useEffect(() => { if (state.step === 'sent') sentRef.current?.focus(); }, [state.step]);
+  const set = (k) => (e) => {
+    const v = e.target.value;
+    setF(x => ({ ...x, [k]: v }));
+    // an email or a phone number: typing either clears that message
+    if (errs[k] || ((k === 'email' || k === 'phone') && (errs.email || errs.phone))) {
+      setErrs(x => ({ ...x, [k]: '', ...(k === 'email' || k === 'phone' ? { email: '', phone: '' } : {}) }));
+    }
   };
+  const check = () => {
+    const e = {};
+    const email = f.email.trim(), phone = f.phone.trim();
+    if (!f.name.trim()) e.name = 'Please tell us your name.';
+    if (phone && (!/^[+()\d\s.-]+$/.test(phone) || phone.replace(/\D/g, '').length < 7 || phone.replace(/\D/g, '').length > 15)) e.phone = 'That phone number doesn’t look right.';
+    if (email && !/^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[A-Za-z]{2,}$/.test(email)) e.email = 'That email address doesn’t look right.';
+    if (!email && !phone) e.email = 'Please give an email address or a phone number, so we can reply.';
+    if (f.message.trim().length < 2) e.message = 'Please write a few words about what you need.';
+    return e;
+  };
+  const send = async (ev) => {
+    ev.preventDefault();
+    if (state.step === 'sending') return;
+    const e = check();
+    setErrs(e);
+    const first = CONTACT_FIELDS.find(k => e[k]);
+    if (first) { refs[first].current?.focus(); return; }
+    setState({ step: 'sending', error: '' });
+    try {
+      const r = await fetch(`${API}/public/contact`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...f, page: 'contact', t: Date.now() - opened.current }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        if (d.field && refs[d.field]) {
+          setErrs({ [d.field]: d.error });
+          setState({ step: 'form', error: '' });
+          refs[d.field].current?.focus();
+          return;
+        }
+        setState({ step: 'form', error: d.error || 'Sorry, we couldn’t send your message just now. Please try again in a few minutes.' });
+        return;
+      }
+      setState({ step: 'sent', error: '', first: f.name.trim().split(/\s+/)[0] });
+    } catch {
+      setState({ step: 'form', error: 'We couldn’t reach Yanvio just now. Please check your connection and try again.' });
+    }
+  };
+  const again = () => { setF(empty); setErrs({}); opened.current = Date.now(); setState({ step: 'form', error: '' }); };
+  const field = (k) => ({
+    id: `c-${k}`, ref: refs[k], value: f[k], onChange: set(k),
+    'aria-invalid': errs[k] ? 'true' : undefined,
+    'aria-describedby': [errs[k] && `c-${k}-err`, (k === 'phone' || k === 'email') && 'c-reach'].filter(Boolean).join(' ') || undefined,
+  });
+  const err = (k) => errs[k] ? <div className="ferr" id={`c-${k}-err`}>{errs[k]}</div> : null;
+  const sending = state.step === 'sending';
   return (
     <>
       <section className="sec">
         <div className="split">
-          <div className="cform">
-            <label>Name</label>
-            <input className="inp" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} placeholder="Your name" />
-            <label>Phone</label>
-            <input className="inp" value={f.phone} onChange={e => setF({ ...f, phone: e.target.value })} placeholder="Your number" />
-            <label>Email</label>
-            <input className="inp" value={f.email} onChange={e => setF({ ...f, email: e.target.value })} placeholder="you@business.co.uk" />
-            <label>Write us</label>
-            <textarea value={f.msg} onChange={e => setF({ ...f, msg: e.target.value })} placeholder="How can we help?" />
-            <button className="btn" style={{ width: '100%', marginTop: 16 }} onClick={send}>Send</button>
-          </div>
+          {state.step === 'sent' ? (
+            <div className="cform csent" role="status" tabIndex={-1} ref={sentRef}>
+              <div className="tick" aria-hidden="true">✓</div>
+              <h2 className="dsp">Thanks{state.first ? `, ${state.first}` : ''}. We’ve got your message.</h2>
+              <p>The Yanvio team will get back to you as soon as we can, during our business hours (Monday to Friday, 9am to 6pm).</p>
+              <button type="button" className="btn ghost" onClick={again}>Send another message</button>
+            </div>
+          ) : (
+          <form className="cform" onSubmit={send} noValidate aria-label="Send us a message">
+            <label htmlFor="c-name">Name</label>
+            <input className="inp" {...field('name')} placeholder="Your name" autoComplete="name" maxLength={80} required />
+            {err('name')}
+            <label htmlFor="c-phone">Phone</label>
+            <input className="inp" {...field('phone')} type="tel" placeholder="Your number" autoComplete="tel" maxLength={30} />
+            {err('phone')}
+            <label htmlFor="c-email">Email</label>
+            <input className="inp" {...field('email')} type="email" placeholder="you@business.co.uk" autoComplete="email" maxLength={160} />
+            {err('email')}
+            <div className="fhint" id="c-reach">A phone number or an email is enough: whichever suits you.</div>
+            <label htmlFor="c-message">Message</label>
+            <textarea {...field('message')} placeholder="Tell us about your shop and how we can help" maxLength={4000} required />
+            {err('message')}
+            {/* for robots only: people never see or fill this in */}
+            <div className="hp" aria-hidden="true">
+              <label htmlFor="c-hp">Leave this empty</label>
+              <input id="c-hp" tabIndex={-1} autoComplete="off" value={f.company_website} onChange={set('company_website')} />
+            </div>
+            {state.error && (
+              <div className="cerr" role="alert">
+                {state.error.includes(TEAM_EMAIL)
+                  ? state.error.split(TEAM_EMAIL).flatMap((t, i) => (i ? [<a key={i} href={`mailto:${TEAM_EMAIL}`}>{TEAM_EMAIL}</a>, t] : [t]))
+                  : <>{state.error} You can also email <a href={`mailto:${TEAM_EMAIL}`}>{TEAM_EMAIL}</a>.</>}
+              </div>
+            )}
+            <button className="btn" type="submit" style={{ width: '100%', marginTop: 16 }} disabled={sending} aria-busy={sending || undefined}>
+              {sending ? 'Sending…' : 'Send message'}
+            </button>
+            <p className="cnote">
+              We’ll only use your details to reply to you. See our <PageLink to="privacy" go={go}>Privacy Policy</PageLink>.
+            </p>
+          </form>
+          )}
 
           <div>
             <div className="kick">Get in touch with us</div>
@@ -1442,7 +1542,7 @@ export default function Landing({ onLogin }) {
           {page === 'services' && <ServicesPage go={go} />}
           {page === 'pricing' && <PricingPage api={API} go={go} />}
           {page === 'clients' && <ClientsPage go={go} />}
-          {page === 'contact' && <ContactPage />}
+          {page === 'contact' && <ContactPage go={go} />}
           {page === 'privacy' && <PrivacyPage />}
           {page === 'connected' && <ConnectedPage go={go} onLogin={onLogin} />}
           {page === 'connect-failed' && <ConnectFailedPage go={go} />}
@@ -1801,6 +1901,9 @@ const CSS = `
 .sf .btn:hover{background:var(--green-2)}
 .sf .btn:active{transform:translateY(2px);box-shadow:0 2px 0 rgba(0,0,0,.22)}
 .sf .btn:disabled{opacity:.55;cursor:default;transform:none}
+.sf .btn.ghost{background:transparent;color:var(--green);border:1.5px solid var(--line);box-shadow:none}
+.sf .btn.ghost:hover{background:var(--paper);border-color:var(--green-2)}
+.sf .btn.ghost:active{transform:none}
 
 .sec{padding:64px 0}
 .kick{font-family:'Fraunces',Georgia,serif;font-style:italic;font-weight:500;font-size:20px;line-height:1.3;color:var(--green)}
@@ -1846,6 +1949,19 @@ const CSS = `
 .cform textarea{width:100%;padding:12px 14px;font-size:15px;font-family:inherit;border:1.5px solid var(--line);
   border-radius:11px;background:#fff;color:var(--ink);outline:none;min-height:110px;resize:vertical}
 .cform textarea:focus{border-color:var(--green-2);box-shadow:0 0 0 3px rgba(27,94,74,.14)}
+.cform .ferr{color:#B3261E;font-size:13.5px;font-weight:600;margin-top:6px;line-height:1.45}
+.cform .inp[aria-invalid="true"],.cform textarea[aria-invalid="true"]{border-color:#B3261E}
+.cform .fhint{font-size:13px;color:var(--ink-faint);margin-top:8px;line-height:1.45}
+.cform .cerr{margin-top:16px;padding:12px 14px;border-radius:11px;background:#FDECEA;color:#8C1D18;font-size:14px;line-height:1.55}
+.cform .cerr a{color:#8C1D18;font-weight:700}
+.cform .cnote{margin:12px 0 0;font-size:13px;color:var(--ink-faint);line-height:1.5;text-align:center}
+.cform .cnote a{color:var(--green-2);font-weight:600}
+.cform .hp{position:absolute;left:-10000px;top:auto;width:1px;height:1px;overflow:hidden}
+.csent{text-align:center;padding:44px 28px}
+.sf .csent:focus,.sf .csent:focus-visible{outline:none}
+.csent .tick{width:58px;height:58px;border-radius:50%;background:#E4F4EE;color:#12855F;display:grid;place-items:center;font-size:28px;margin:0 auto 16px}
+.sf .sec .csent h2{font-size:clamp(23px,2.6vw,28px);margin:0 0 10px;line-height:1.15;letter-spacing:-.02em;text-wrap:balance}
+.csent p{font-size:15.5px;color:var(--ink-2);line-height:1.65;margin:0 auto 22px;max-width:380px}
 .cdetail{display:grid;gap:22px}
 .cdetail .d h4{font-family:'Fraunces',Georgia,serif;font-style:italic;font-weight:600;font-size:19px;color:var(--green);margin-bottom:4px}
 .cdetail .d p{font-size:17px;line-height:1.6;color:var(--ink)}
@@ -1941,6 +2057,7 @@ const CSS = `
   .band{padding:38px 0}
   .band>div{padding:0 18px!important}
   .cform,.logincard{padding:20px}
+  .cform .inp,.cform textarea{font-size:16px}
   .tags span{font-size:14px;padding:8px 14px}
   .bigbtn{padding:14px 24px;font-size:16px}
   .phone{width:270px;height:508px}

@@ -27,6 +27,7 @@ import { MenuPreview, MarkChips, MarkBadges, SECTION_IDEAS, MENU_CSS } from './M
 // Insights and the Admin feature switches load only when opened
 const Insights = lazy(() => import('./Insights').then(m => ({ default: m.Insights })));
 const FeaturesAdmin = lazy(() => import('./Features').then(m => ({ default: m.FeaturesAdmin })));
+const Enquiries = lazy(() => import('./Enquiries').then(m => ({ default: m.Enquiries })));
 const InsightsIcon = BarChart3;
 const Waiting = () => <div className="card" style={{ padding: 20, color: 'var(--muted)' }}>Loading…</div>;
 
@@ -1820,7 +1821,7 @@ function SetupGuide({ products, pay, orders, channel, me, go, onDismiss }) {
 function Dashboard({ token, merchant, onLogout }) {
   const [dark, setDark] = useTheme();
   const [view, setView] = useState('orders');
-  const [adminTab, setAdminTab] = useState(() => store.get('yv_admin_tab') === 'billing' ? 'billing' : 'features');
+  const [adminTab, setAdminTab] = useState(() => ['billing', 'enquiries'].includes(store.get('yv_admin_tab')) ? store.get('yv_admin_tab') : 'features');
   const [cmd, setCmd] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);   // the ☰ menu on phones
   const menuBtn = useRef(null);
@@ -2790,11 +2791,13 @@ function Dashboard({ token, merchant, onLogout }) {
           {view === 'admin' && me?.is_admin && (
             <div style={{ display: 'grid', gap: 16 }}>
               <div className="yv-tabs" role="tablist" aria-label="Admin" style={{ justifySelf: 'start' }}>
-                {[['features', 'Feature switches'], ['billing', 'Billing']].map(([k, l]) => (
+                {[['features', 'Feature switches'], ['billing', 'Billing'], ['enquiries', 'Enquiries']].map(([k, l]) => (
                   <button key={k} role="tab" className="yv-tab" aria-selected={adminTab === k} onClick={() => { setAdminTab(k); store.set('yv_admin_tab', k); }}>{l}</button>
                 ))}
               </div>
-              {adminTab === 'billing' ? <AdminPage api={API} authFetch={authFetch} /> : <Suspense fallback={<Waiting />}><FeaturesAdmin api={API} authFetch={authFetch} /></Suspense>}
+              {adminTab === 'billing' ? <AdminPage api={API} authFetch={authFetch} />
+                : adminTab === 'enquiries' ? <Suspense fallback={<Waiting />}><Enquiries api={API} authFetch={authFetch} /></Suspense>
+                : <Suspense fallback={<Waiting />}><FeaturesAdmin api={API} authFetch={authFetch} /></Suspense>}
             </div>
           )}
 
