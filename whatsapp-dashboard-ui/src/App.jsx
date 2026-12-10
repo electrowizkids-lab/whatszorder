@@ -28,6 +28,7 @@ import { MenuPreview, MarkChips, MarkBadges, SECTION_IDEAS, MENU_CSS } from './M
 const Insights = lazy(() => import('./Insights').then(m => ({ default: m.Insights })));
 const FeaturesAdmin = lazy(() => import('./Features').then(m => ({ default: m.FeaturesAdmin })));
 const Enquiries = lazy(() => import('./Enquiries').then(m => ({ default: m.Enquiries })));
+const NewOrder = lazy(() => import('./NewOrder'));
 const InsightsIcon = BarChart3;
 const Waiting = () => <div className="card" style={{ padding: 20, color: 'var(--muted)' }}>Loading…</div>;
 
@@ -493,10 +494,19 @@ const vatRows = (o) => (Array.isArray(o.vat_lines) ? o.vat_lines
   : Number(o.vat_amount) > 0 ? [{ rate: Number(o.vat_rate), vat: Number(o.vat_amount) }] : [])
   .filter(l => Number(l.vat) > 0);
 
-function Docket({ o, onAdvance, onPaid, onCancel, demo }) {
+// How a phone order reached the customer on WhatsApp (phoneOrders.ts).
+const WA_LINE = {
+  sent:     { c: 'var(--moss)',  text: () => 'Sent on WhatsApp' },
+  template: { c: 'var(--moss)',  text: () => 'Sent on WhatsApp (approved order message)' },
+  waiting:  { c: 'var(--amber)', text: (o) => `Not sent yet. ${o.wa_error || ''}` },
+  failed:   { c: 'var(--ember)', text: (o) => `Not sent: ${o.wa_error || 'WhatsApp didn’t take it.'}` },
+};
+
+function Docket({ o, onAdvance, onPaid, onCancel, onSendWa, waBusy, demo }) {
   const s = LIFE[stage(o)] || LIFE.received;
   const a = ACTION[o.status];
   const paid = o.payment_status === 'paid';
+  const wa = o.source === 'phone' && o.status !== 'cancelled' ? WA_LINE[o.wa_status] : null;
   return (
     <div className="docket">
       <div className="spine" style={{ background: s.c }} />
@@ -506,6 +516,11 @@ function Docket({ o, onAdvance, onPaid, onCancel, demo }) {
         <span className="tag mono" style={{ background: paid ? 'var(--moss-soft)' : 'var(--amber-soft)', color: paid ? 'var(--moss)' : 'var(--amber)' }}>
           {paid ? 'PAID' : 'UNPAID'}
         </span>
+        {o.source === 'phone' && (
+          <span className="tag" title="Taken by phone" style={{ background: 'var(--sky-soft)', color: 'var(--sky)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <Phone size={11} />Phone
+          </span>
+        )}
         <span className="mono" style={{ marginLeft: 'auto', fontSize: 11.5, color: 'var(--faint)' }}>
           {ago(o.created_at)} · {clock(o.created_at)}
         </span>
@@ -520,6 +535,17 @@ function Docket({ o, onAdvance, onPaid, onCancel, demo }) {
               <a href={'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(o.delivery_pin || o.delivery_address)}
                 target="_blank" rel="noreferrer" style={{ color: 'var(--indigo)', fontWeight: 600, whiteSpace: 'nowrap' }}>Map</a>
             </span>
+          </div>
+        )}
+        {wa && (
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 8, fontSize: 12.5, color: wa.c, lineHeight: 1.45 }}>
+            {['waiting', 'failed'].includes(o.wa_status) ? <AlertTriangle size={13} style={{ flexShrink: 0 }} /> : <CheckCircle2 size={13} style={{ flexShrink: 0 }} />}
+            <span style={{ flex: '1 1 200px', minWidth: 0 }}>{wa.text(o)}</span>
+            {!demo && onSendWa && ['waiting', 'failed'].includes(o.wa_status) && (
+              <button className="chip" onClick={() => onSendWa(o)} disabled={waBusy === o.id}>
+                {waBusy === o.id ? <Loader size={13} className="spin" /> : <Send size={13} />}Send on WhatsApp
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -1845,6 +1871,8 @@ function Dashboard({ token, merchant, onLogout }) {
   const [loading, setLoading] = useState(true);
   const [offline, setOffline] = useState(false);
   const [toast, setToast] = useState(null);
+  const [newOrder, setNewOrder] = useState(false); // Orders → New order (NewOrder.jsx)
+  const [waBusy, setWaBusy] = useState(null);      // the phone order being sent again
   const [setupHidden, setSetupHidden] = useState(() => store.get('yv_setup_hidden') === '1');
 
   const [oFilter, setOFilter] = useState('all');
@@ -1948,8 +1976,17 @@ function Dashboard({ token, merchant, onLogout }) {
     });
     s.on('order:new', (o) => {
       loadConvos(); loadOrders(); loadProducts();
+      if (o.source === 'phone') return; // placed from this dashboard: no need to announce it
       setToast({ kind: 'new', no: o.order_no, total: o.total_amount });
       setTimeout(() => setToast(null), 6000);
+    });
+    // a phone order reached WhatsApp, or didn't
+    s.on('order:wa', () => loadOrders());
+    // a customer tapped Chat with us
+    s.on('chat:wanted', (c) => {
+      loadConvos();
+      setToast({ kind: 'chat', name: c.name, customer_id: c.customer_id });
+      setTimeout(() => setToast(null), 9000);
     });
     s.on('order:paid', (o) => {
       loadOrders();
@@ -2002,6 +2039,19 @@ function Dashboard({ token, merchant, onLogout }) {
   const markPaid = async (o) => {
     if (!window.confirm(`Mark order ${o.order_no} as paid?\n\nOnly do this once the money has reached you, for example by bank transfer, in cash, or a payment you can see in Stripe. The customer will be told their payment was received.`)) return;
     await orderChange(o.id, `${API}/api/orders/real/${o.id}/paid`, { method: 'POST' }, { payment_status: 'paid' }, { payment_status: o.payment_status });
+  };
+  // A phone order that hasn't reached the customer: try again now.
+  const sendWa = async (o) => {
+    setWaBusy(o.id);
+    try {
+      const r = await authFetch(`${API}/api/phone-orders/${o.id}/send`, { method: 'POST' });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) window.alert(d.error || 'It wasn’t sent. Please try again.');
+      else if (d.wa_status) setOrders(p => p.map(x => x.id === o.id ? { ...x, wa_status: d.wa_status, wa_error: d.wa_error } : x));
+      if (r.ok && !d.success) window.alert(d.wa_status === 'waiting' ? `Not sent yet. ${d.wa_error || ''}` : `Not sent: ${d.wa_error || 'WhatsApp didn’t take it.'}`);
+    } catch (e) {
+      if (e.message !== 'unauthorized') window.alert('Couldn’t reach Yanvio. Check your connection and try again.');
+    } finally { setWaBusy(null); }
   };
   const cancelOrder = async (o) => {
     if (!window.confirm(`Cancel order ${o.order_no}?\n\nThe customer will be told on WhatsApp${o.pay_online ? ', and their Pay button will stop working' : ''}.`)) return;
@@ -2247,6 +2297,7 @@ function Dashboard({ token, merchant, onLogout }) {
     { label: dark ? 'Switch to light theme' : 'Switch to dark theme', icon: dark ? Sun : Moon, run: () => setDark(!dark) },
     { label: 'Show orders needing action', icon: Clock, run: () => { setView('orders'); setOFilter('received'); } },
     { label: 'Show all orders', icon: Receipt, run: () => { setView('orders'); setOFilter('all'); setOQuery(''); } },
+    ...(me?.features?.phone_orders !== false ? [{ label: 'New order (taken by phone)', icon: Phone, run: () => { setView('orders'); setNewOrder(true); } }] : []),
     { label: 'Log out', icon: LogOut, run: onLogout },
   ];
 
@@ -2343,6 +2394,12 @@ function Dashboard({ token, merchant, onLogout }) {
                   <input className="inp" value={oQuery} onChange={e => setOQuery(e.target.value)}
                     placeholder="Search orders or customers" style={{ padding: '9px 12px 9px 34px', fontSize: 13.5, borderRadius: 20 }} />
                 </div>
+                {me?.features?.phone_orders !== false && (
+                  <button className="btn" onClick={() => setNewOrder(true)} title="An order taken by phone"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 6, borderRadius: 20, padding: '9px 15px', fontSize: 13.5 }}>
+                    <Plus size={15} />New order
+                  </button>
+                )}
               </div>
 
               {loading && <div className="dockets">{[0, 1].map(i => <div key={i} className="skel" style={{ height: 210 }} />)}</div>}
@@ -2366,7 +2423,7 @@ function Dashboard({ token, merchant, onLogout }) {
               <div className="dockets">
                 {visOrders.map((o, i) => (
                   <div key={o.id} className="lift" style={{ animationDelay: `${Math.min(i, 8) * 40}ms` }}>
-                    <Docket o={o} onAdvance={advance} onPaid={markPaid} onCancel={cancelOrder} />
+                    <Docket o={o} onAdvance={advance} onPaid={markPaid} onCancel={cancelOrder} onSendWa={sendWa} waBusy={waBusy} />
                   </div>
                 ))}
               </div>
@@ -2402,6 +2459,12 @@ function Dashboard({ token, merchant, onLogout }) {
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                           <b className="convo-name" style={{ fontSize: 14.5 }}>{c.name || 'Unknown'}</b>
+                          {c.wants_chat_at && (
+                            <span className="tag" title="Tapped Chat with us on WhatsApp: the bot is staying quiet so you can reply"
+                              style={{ background: 'var(--indigo-soft)', color: 'var(--indigo)', flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <MessagesSquare size={11} />Wants to chat
+                            </span>
+                          )}
                           <span className="mono" style={{ marginLeft: 'auto', fontSize: 11.5, color: 'var(--faint)', whiteSpace: 'nowrap', flexShrink: 0 }}>{ago(c.latest_time)}</span>
                         </div>
                         <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -2908,7 +2971,7 @@ function Dashboard({ token, merchant, onLogout }) {
       )}
 
       {/* toast */}
-      {toast && (
+      {toast && toast.kind !== 'chat' && (
         <div className="card pop toast">
           <div style={{ width: 34, height: 34, borderRadius: 10, background: toast.kind === 'paid' ? 'var(--moss-soft)' : 'var(--indigo-soft)', color: toast.kind === 'paid' ? 'var(--moss)' : 'var(--indigo)', display: 'grid', placeItems: 'center' }}>
             {toast.kind === 'paid' ? <CheckCircle2 size={17} /> : <Receipt size={17} />}
@@ -2918,6 +2981,26 @@ function Dashboard({ token, merchant, onLogout }) {
             <div className="mono" style={{ fontSize: 12.5, color: 'var(--muted)' }}>{toast.no} · {gbp(toast.total)}</div>
           </div>
         </div>
+      )}
+      {toast?.kind === 'chat' && (
+        <button className="card pop toast" style={{ border: '1px solid var(--line)', cursor: 'pointer', textAlign: 'left', font: 'inherit', color: 'inherit' }}
+          onClick={() => { setToast(null); setView('chats'); setOpenId(toast.customer_id); }}>
+          <div style={{ width: 34, height: 34, borderRadius: 10, background: 'var(--indigo-soft)', color: 'var(--indigo)', display: 'grid', placeItems: 'center' }}>
+            <MessagesSquare size={17} />
+          </div>
+          <div>
+            <div className="dsp" style={{ fontSize: 14 }}>{toast.name || 'A customer'} wants to chat</div>
+            <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>Tap to open the chat. The bot stays quiet so you can reply.</div>
+          </div>
+        </button>
+      )}
+
+      {/* Orders → New order (an order taken by phone) */}
+      {newOrder && (
+        <Suspense fallback={null}>
+          <NewOrder api={API} authFetch={authFetch} products={products}
+            onClose={() => setNewOrder(false)} onPlaced={() => { loadOrders(); loadProducts(); loadConvos(); }} />
+        </Suspense>
       )}
 
       {/* chat drawer */}

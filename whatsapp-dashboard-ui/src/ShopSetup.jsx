@@ -1,10 +1,12 @@
 // src/ShopSetup.jsx — "Set up your shop" (the Settings page)
 // ─────────────────────────────────────────────────────────────
-// Everything a shop sets once, on one page, in three sections:
+// Everything a shop sets once, on one page, in four sections:
 //   Your business     logo, business address, VAT number
 //   Getting paid      the shop's own Stripe account
 //   Delivery & VAT    minimum order, delivery charge, free delivery,
 //                     VAT rate and whether prices include it
+//   WhatsApp welcome  what "hi" gets, and the number to call
+//                     (WelcomeSettings.jsx, loaded with this page)
 // Each section says whether it's done; one Save saves them all.
 //
 // A new shop lands here straight after logging in (until it presses
@@ -13,8 +15,10 @@
 // The preview line is worded exactly like the one the bot puts under
 // the WhatsApp menu, so what the merchant sees is what customers see.
 // ─────────────────────────────────────────────────────────────
-import { useEffect, useState } from 'react';
-import { Store, CreditCard, Truck, Check, ImagePlus, Trash2 } from 'lucide-react';
+import { useEffect, useState, lazy, Suspense } from 'react';
+import { Store, CreditCard, Truck, Check, ImagePlus, Trash2, MessageCircle } from 'lucide-react';
+
+const WelcomeSettings = lazy(() => import('./WelcomeSettings'));
 
 const MAX = 10000; // £ — the server refuses anything bigger, it's a typo
 const money = (n) => '£' + Number(n || 0).toFixed(2);
@@ -139,7 +143,7 @@ function Badge({ state }) {
   return <span className={`ss-badge ${state}`}>{state === 'done' && <Check size={13} />}{text}</span>;
 }
 
-function Section({ icon: Icon, title, sub, state, children, id }) {
+function Section({ icon: Icon, title, sub, state, children, id, badge }) {
   return (
     <section className="card lift ss-sec" aria-labelledby={`${id}-title`}>
       <div className="ss-head">
@@ -148,7 +152,7 @@ function Section({ icon: Icon, title, sub, state, children, id }) {
           <div className="dsp" id={`${id}-title`}>{title}</div>
           {sub && <div className="ss-sub">{sub}</div>}
         </div>
-        <Badge state={state} />
+        {badge !== undefined ? badge : <Badge state={state} />}
       </div>
       <div className="ss-body">{children}</div>
     </section>
@@ -204,7 +208,8 @@ export default function ShopSetup({ api, authFetch, me, isNew, onMe, onPay, go }
   const [logoBusy, setLogoBusy] = useState(false);
   const [phase, setPhase] = useState('loading');  // loading | ready | error
   const [busy, setBusy] = useState(false);
-  const [errs, setErrs] = useState({ business: '', pay: '', rules: '', logo: '' });
+  const [errs, setErrs] = useState({ business: '', pay: '', rules: '', logo: '', welcome: '' });
+  const [welcome, setWelcome] = useState(null);   // WelcomeSettings: { dirty, problem, on, save, … }
   const [savedOnce, setSavedOnce] = useState(false);
   const [flash, setFlash] = useState('');         // "Saved" message
   const [finished, setFinished] = useState(false);
@@ -241,7 +246,8 @@ export default function ShopSetup({ api, authFetch, me, isNew, onMe, onPay, go }
   const rulesDirty = !!saved && !(same(form.min, saved.min) && same(form.fee, saved.fee) && same(form.free, saved.free) &&
     form.vat === saved.vat && (rate === null || rate === 0 || form.incl === saved.incl));
   const businessDirty = !!saved && rcptOn && (tidyAddr(form.addr) !== tidyAddr(saved.addr) || vatNoFrom(form.vatno) !== vatNoFrom(saved.vatno));
-  const dirty = rulesDirty || businessDirty || keysGiven;
+  const welcomeDirty = Boolean(welcome?.dirty);
+  const dirty = rulesDirty || businessDirty || keysGiven || welcomeDirty;
   const min = bad.min ? 0 : v.min || 0;
   const fee = bad.fee ? 0 : v.fee || 0;
   const free = bad.free ? 0 : v.free || 0;
@@ -303,8 +309,8 @@ export default function ShopSetup({ api, authFetch, me, isNew, onMe, onPay, go }
 
   // ── one Save for all three sections ──
   const save = async () => {
-    if (moneyBad || bad.vatno) return;
-    setBusy(true); setFlash(''); setErrs({ business: '', pay: '', rules: '', logo: '' });
+    if (moneyBad || bad.vatno || (welcomeDirty && welcome.problem)) return;
+    setBusy(true); setFlash(''); setErrs({ business: '', pay: '', rules: '', logo: '', welcome: '' });
     try {
       if (rulesDirty || businessDirty || (isNew && !savedOnce)) {
         const body = { min_order_value: v.min, delivery_fee: v.fee, free_delivery_over: v.free };
@@ -333,6 +339,10 @@ export default function ShopSetup({ api, authFetch, me, isNew, onMe, onPay, go }
         const p = await authFetch(`${api}/api/payment-account`);
         if (p.ok) setPay(await p.json());
         onPay?.();
+      }
+      if (welcomeDirty) {
+        const w = await welcome.save();
+        if (!w.ok) { setErrs(x => ({ ...x, welcome: w.error })); return; }
       }
       if (isNew) {
         const r = await authFetch(`${api}/api/setup/complete`, { method: 'POST' });
@@ -528,6 +538,17 @@ export default function ShopSetup({ api, authFetch, me, isNew, onMe, onPay, go }
         {errs.rules && <div role="alert" className="ss-alert">{errs.rules}</div>}
       </Section>
 
+      <Section id="ss-welcome" icon={MessageCircle} title="WhatsApp welcome"
+        badge={welcome?.ready && welcome.available
+          ? <span className={`ss-badge ${welcome.on ? 'done' : 'todo'}`}>{welcome.on && <Check size={13} />}{welcome.on ? 'On' : 'Off'}</span>
+          : null}
+        sub="What customers get when they say hi to your WhatsApp number, and the number they can call.">
+        <Suspense fallback={<div className="ss-hint">Loading…</div>}>
+          <WelcomeSettings api={api} authFetch={authFetch} disabled={off} logo={logo} onState={setWelcome} />
+        </Suspense>
+        {errs.welcome && <div role="alert" className="ss-alert">{errs.welcome}</div>}
+      </Section>
+
       {(dirty || (isNew && !finished) || flash) && (
         <div className="ss-bar" role="region" aria-label="Save your settings">
           <div style={{ fontSize: 13.5, color: 'var(--muted)', minWidth: 0, flex: '1 1 180px' }}>
@@ -536,7 +557,7 @@ export default function ShopSetup({ api, authFetch, me, isNew, onMe, onPay, go }
             ) : isNew && !finished ? <>{doneCount} of 3 sections done.<span className="ss-bar-more"> Anything you skip can be added later.</span></> : 'You have unsaved changes.'}
           </div>
           {(dirty || (isNew && !finished)) && (
-            <button className="btn" onClick={save} disabled={off || moneyBad || bad.vatno}>
+            <button className="btn" onClick={save} disabled={off || moneyBad || bad.vatno || Boolean(welcomeDirty && welcome.problem)}>
               {busy ? 'Saving…' : isNew && !finished ? 'Save and finish' : 'Save'}
             </button>
           )}
