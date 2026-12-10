@@ -241,7 +241,8 @@ export function renderReceipt(r: ReceiptData): string {
 </html>`;
 }
 
-function plainPage(title: string, text: string) {
+// A page with a heading and a line of text (also /pay, phoneOrders.ts).
+export function plainPage(title: string, text: string) {
   return `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow"><title>${esc(title)}</title>
 <style>body{margin:0;background:#f2f3f5;color:#1b1f24;font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}

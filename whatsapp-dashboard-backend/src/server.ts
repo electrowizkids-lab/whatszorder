@@ -33,6 +33,10 @@ import { billingWebhook, publicPlans, billingGuard, billingRouter, adminRouter, 
 import { featuresAdminRouter, featureFlags } from './features';
 import { insightsRouter, orderTotals } from './insights';
 import { releaseOrderStock, STOCK_MAX } from './stock';
+import { welcomeRouter } from './welcome';
+import {
+  phoneOrdersRouter, payRoute, initPhoneOrders, orderMessageFailed, deliverWaitingFor, sendUpdateTemplate, phoneOrdersStartup,
+} from './phoneOrders';
 
 dotenv.config();
 
@@ -115,6 +119,17 @@ async function saveMessage(
   }
 }
 
+// Phone orders (phoneOrders.ts) tell the dashboard and keep the chat the same way.
+initPhoneOrders({ emit: emitToMerchant, saveMessage });
+
+// The customer tapped Chat with us (bot.ts) and the shop has now replied,
+// so the dashboard stops showing "Wants to chat". Needs migrate_v18.
+async function chatAnswered(customerId: number) {
+  try {
+    await pool.query('UPDATE conversation_state SET human_requested_at = NULL WHERE customer_id = ? AND human_requested_at IS NOT NULL', [customerId]);
+  } catch { /* no migrate_v18 */ }
+}
+
 // A human-readable line for non-text messages (shown in chat history)
 function displayText(message: any): string {
   if (message.type === 'text') return message.text?.body || '';
@@ -160,6 +175,10 @@ app.get('/card/:sig/:file', cardRoute);
 // The menu board picture (board.ts), the same way: signed links only.
 app.get('/board/:sig/:file', boardRoute);
 app.get('/receipt/:token', receiptRoute);
+// An order's Pay button (phone orders, Track order): its Stripe page,
+// made afresh if the last one expired (phoneOrders.ts). No login: the
+// receipt key is the key.
+app.get('/pay/:token', payRoute);
 
 // ─────────────────────────────────────────────────────────────
 // EMBEDDED SIGNUP RETURN PAGE
@@ -225,6 +244,7 @@ async function handleMessageEcho(value: any) {
 
     await saveMessage(merchantId, customerId, 'outbound', displayText(echo), echo?.id || null);
     await pauseBot(customerId);
+    await chatAnswered(customerId);
     console.log(`🤫 [merchant ${merchantId}] shop owner replied to ${customerPhone} — bot paused for this chat`);
   }
 }
@@ -306,6 +326,8 @@ app.post('/webhook', async (req: Request, res: Response) => {
         // Menu cards, a product photo or the Pay button that couldn't be
         // delivered get their plain version sent instead.
         await sendFallbackFor(String(status.id || ''), [err?.code, err?.title].filter(Boolean).join(' ') || 'no reason given');
+        // A phone order's message: the docket says it didn't arrive, and why.
+        await orderMessageFailed(String(status.id || ''), err?.code, err?.message || err?.title || '');
       } else {
         console.log(line);
       }
@@ -418,6 +440,14 @@ app.post('/webhook', async (req: Request, res: Response) => {
       } catch (ackError: any) {
         console.error('❌ Hint reply failed:', ackError.response?.data?.error?.message || ackError.message);
       }
+    }
+
+    // A phone order still to send to this customer goes now: they've just
+    // opened their 24 hours (phoneOrders.ts).
+    try {
+      await deliverWaitingFor(merchantId, customerId);
+    } catch (e: any) {
+      console.error('❌ Waiting phone orders not sent:', e.message);
     }
   } catch (error) {
     console.error('❌ Error processing webhook payload:', error);
@@ -551,14 +581,20 @@ app.post('/webhook/stripe', async (req: Request, res: Response) => {
     // off in time): the money is in, so record it, and say a refund is due.
     if (order.status === 'cancelled') {
       console.warn(`⚠️ [merchant ${order.merchant_id}] PAYMENT received for CANCELLED order ${order.order_no}: refund it in Stripe`);
-      await notifyCustomer(order.merchant_id, order.customer_id, order.whatsapp_id,
-        `We’ve received your payment for order *${order.order_no}*, but this order had already been cancelled. The shop will refund you.`,
-        'Paid-after-cancel');
+      if (!(await sendUpdateTemplate(order.merchant_id, order.customer_id, order.whatsapp_id, order.order_no,
+        'we have received your payment, but this order had already been cancelled. The shop will refund you.'))) {
+        await notifyCustomer(order.merchant_id, order.customer_id, order.whatsapp_id,
+          `We’ve received your payment for order *${order.order_no}*, but this order had already been cancelled. The shop will refund you.`,
+          'Paid-after-cancel');
+      }
       return;
     }
 
     const txt = `\u2705 Payment received for order *${order.order_no}*. Your order is confirmed \u2014 we\u2019ll keep you posted as it\u2019s prepared. Thank you!`;
-    await sendPaidMessage(order.merchant_id, order.customer_id, order.whatsapp_id, order.id, txt, 'Paid-notification');
+    if (!(await sendUpdateTemplate(order.merchant_id, order.customer_id, order.whatsapp_id, order.order_no,
+      'we have received your payment, thank you. Your order is confirmed and we will keep you posted as it is prepared.'))) {
+      await sendPaidMessage(order.merchant_id, order.customer_id, order.whatsapp_id, order.id, txt, 'Paid-notification');
+    }
     console.log(`💰 [merchant ${order.merchant_id}] PAYMENT received for ${order.order_no}`);
   } catch (e) {
     console.error('❌ Stripe webhook error:', e);
@@ -588,6 +624,10 @@ app.use('/api/admin/enquiries', contactAdminRouter);
 app.use('/api/admin', adminRouter);
 // Insights (insights.ts): each part only for shops it's switched on for
 app.use('/api/insights', insightsRouter);
+// Settings → WhatsApp welcome (welcome.ts), and orders taken by phone
+// (phoneOrders.ts)
+app.use('/api/welcome', welcomeRouter);
+app.use('/api/phone-orders', phoneOrdersRouter);
 
 // ─────────────────────────────────────────────────────────────
 // FRONTEND API — merchant-scoped
@@ -707,13 +747,25 @@ app.get('/api/orders', async (req: AuthedRequest, res: Response) => {
         SELECT cm.customer_id, cm.message_text, cm.timestamp
         FROM chat_messages cm
         INNER JOIN (
-          SELECT customer_id, MAX(timestamp) AS mx
+          -- the last message saved, by id: several can share the latest
+          -- second (a message and the bot's reply), which listed the
+          -- customer more than once
+          SELECT customer_id, MAX(id) AS mx
           FROM chat_messages GROUP BY customer_id
-        ) latest ON cm.customer_id = latest.customer_id AND cm.timestamp = latest.mx
+        ) latest ON cm.id = latest.mx
       ) lm ON lm.customer_id = c.id
       WHERE c.merchant_id = ?
       ORDER BY lm.timestamp DESC
     `, [req.merchantId]);
+    // Customers who tapped Chat with us in the last day and haven't had a
+    // reply yet (migrate_v18).
+    try {
+      const [w]: any = await pool.query(
+        `SELECT cs.customer_id, cs.human_requested_at FROM conversation_state cs JOIN customers c ON c.id = cs.customer_id
+         WHERE c.merchant_id = ? AND cs.human_requested_at > NOW() - INTERVAL 1 DAY`, [req.merchantId]);
+      const asked = new Map(w.map((x: any) => [x.customer_id, x.human_requested_at]));
+      for (const r of rows) r.wants_chat_at = asked.get(r.id) || null;
+    } catch { /* not migrated yet */ }
     res.json(rows);
   } catch (error) {
     console.error('Error fetching orders:', error);
@@ -798,6 +850,17 @@ app.get('/api/orders/real', async (req: AuthedRequest, res: Response) => {
         }
       } catch { /* not migrated yet */ }
     }
+    // Taken by phone, and whether WhatsApp has it yet (migrate_v18).
+    const phoneBy: Record<number, any> = {};
+    if (orders.length) {
+      try {
+        const [x]: any = await pool.query(
+          'SELECT id, source, wa_status, wa_error FROM orders WHERE id IN (?)',
+          [orders.map((o: any) => o.id)]
+        );
+        for (const e of x) phoneBy[e.id] = e;
+      } catch { /* not migrated yet */ }
+    }
     const sum = (its: any[]) => its.reduce((s, it) => s + Number(it.line_total), 0);
     res.json(orders.map(({ payment_ref, ...o }: any) => ({
       ...o,
@@ -809,6 +872,9 @@ app.get('/api/orders/real', async (req: AuthedRequest, res: Response) => {
       vat_included: vatBy[o.id]?.vat_included === null || vatBy[o.id]?.vat_included === undefined ? null : Number(vatBy[o.id].vat_included) === 1,
       vat_lines: vatLinesOf({ ...o, ...vatBy[o.id], ...extra[o.id] }, sum(byOrder[o.id] || [])),
       receipt_url: extra[o.id]?.receipt_token ? receiptUrl(extra[o.id].receipt_token, req) : null,
+      source: phoneBy[o.id]?.source || null,
+      wa_status: phoneBy[o.id]?.wa_status || null,
+      wa_error: phoneBy[o.id]?.wa_error || null,
       items: byOrder[o.id] || [],
     })));
   } catch (error) {
@@ -856,7 +922,8 @@ app.patch('/api/orders/real/:id/status', async (req: AuthedRequest, res: Respons
     if (restocked) console.log(`📦 [merchant ${req.merchantId}] ${restocked} item${restocked === 1 ? '' : 's'} back in stock from ${order.order_no}`);
     emitToMerchant(req.merchantId!, 'order:real_status', { id: order.id, status });
 
-    if (status === 'fulfilled') {
+    if (status === 'fulfilled' && !(await sendUpdateTemplate(req.merchantId!, order.customer_id, order.whatsapp_id, order.order_no,
+      'your order has been fulfilled. Thank you for shopping with us!'))) {
       const channel = await channelByMerchantId(req.merchantId!);
       if (channel) {
         const txt = `📦 Update: your order *${order.order_no}* has been fulfilled. Thank you for shopping with us! 🙏`;
@@ -871,11 +938,14 @@ app.patch('/api/orders/real/:id/status', async (req: AuthedRequest, res: Respons
     if (status === 'cancelled') {
       const paid = order.payment_status === 'paid';
       if (!paid) await closeCheckout(req.merchantId!, order.payment_ref);
-      await notifyCustomer(req.merchantId!, order.customer_id, order.whatsapp_id,
-        `❌ Your order *${order.order_no}* has been cancelled by the shop.` +
-        (paid ? ' As you’ve already paid, the shop will refund you.' : '') +
-        ' Reply *menu* any time to order again.',
-        'Cancellation');
+      if (!(await sendUpdateTemplate(req.merchantId!, order.customer_id, order.whatsapp_id, order.order_no,
+        'the shop has cancelled this order.' + (paid ? ' As you have already paid, the shop will refund you.' : '')))) {
+        await notifyCustomer(req.merchantId!, order.customer_id, order.whatsapp_id,
+          `❌ Your order *${order.order_no}* has been cancelled by the shop.` +
+          (paid ? ' As you’ve already paid, the shop will refund you.' : '') +
+          ' Reply *menu* any time to order again.',
+          'Cancellation');
+      }
     }
     console.log(`🔄 [merchant ${req.merchantId}] order ${order.order_no} → ${status}`);
     res.json({ success: true, status });
@@ -918,11 +988,16 @@ app.post('/api/orders/real/:id/paid', async (req: AuthedRequest, res: Response) 
     }
     await closeCheckout(req.merchantId!, order.payment_ref);
     emitToMerchant(req.merchantId!, 'order:paid', { id: order.id, order_no: order.order_no, total_amount: order.total_amount });
-    await sendPaidMessage(req.merchantId!, order.customer_id, order.whatsapp_id, order.id,
+    if (!(await sendUpdateTemplate(req.merchantId!, order.customer_id, order.whatsapp_id, order.order_no,
       order.payment_ref
-        ? `✅ Payment received for order *${order.order_no}*. Your order is confirmed — we’ll keep you posted as it’s prepared. Thank you!`
-        : `✅ Payment received for order *${order.order_no}*. Thank you!`,
-      'Paid');
+        ? 'we have received your payment, thank you. Your order is confirmed and we will keep you posted as it is prepared.'
+        : 'we have received your payment, thank you.'))) {
+      await sendPaidMessage(req.merchantId!, order.customer_id, order.whatsapp_id, order.id,
+        order.payment_ref
+          ? `✅ Payment received for order *${order.order_no}*. Your order is confirmed — we’ll keep you posted as it’s prepared. Thank you!`
+          : `✅ Payment received for order *${order.order_no}*. Thank you!`,
+        'Paid');
+    }
     console.log(`💰 [merchant ${req.merchantId}] ${order.order_no} marked as PAID by the shop`);
     res.json({ success: true });
   } catch (e) {
@@ -1541,6 +1616,7 @@ app.post('/api/chat/send', async (req: AuthedRequest, res: Response) => {
 
     const wamid = await sendText(channel as Channel, customerRows[0].whatsapp_id, text);
     await saveMessage(req.merchantId!, customerId, 'outbound', text, wamid);
+    await chatAnswered(Number(customerId));
 
     res.json({ success: true, message: 'Message sent.' });
   } catch (error: any) {
@@ -1572,4 +1648,5 @@ server.listen(PORT, async () => {
   await testDbConnection();
   await billingStartup();
   contactStartup();
+  phoneOrdersStartup();
 });

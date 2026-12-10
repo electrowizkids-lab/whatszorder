@@ -18,24 +18,33 @@ import pool from './db';
 import crypto from 'crypto';
 import { Channel, sendText, sendList, sendButtons, ListSection, sendCarousel, sendCtaUrl, sendImage, MediaRef } from './wa';
 import { createCheckoutForMerchant } from './stripe';
-import { productCardUrl } from './cards';
+import { productCardUrl, publicBase } from './cards';
+import { welcomeWanted, welcomeSettings, fillWelcome, firstName, callNumberText, DEFAULT_WELCOME, WelcomeSettings } from './welcome';
 import { stockOf, takeStock, giveBackStock } from './stock';
 import { loadMenu, shopLook, lastOrder, paysByCard, looksLikeFood, DIET, TAG_WORDS, Menu, MenuItem, ShopLook, Tag } from './menu';
 import { boardLink, boardSource, BoardInput, BoardRow, BoardSection, BoardMark } from './board';
 import { parseOrder, quantityOnly, Line } from './orderText';
+import { vatLinesOf } from './receipt';
 
 const GREETING = /^(hi|hii+|hello|hey|namaste|namaskar|menu|order|start|catalog|catalogue)\b/i;
+// The welcome (migrate_v18) answers a hello; "menu", "order" and the like
+// still open the menu straight away. More ways of saying hello than wake
+// a paused bot: "good morning" to a shop owner who is chatting is for him.
+const HELLO = /^(hi+|hello|helo|hallo|hey+|heya|hiya|yo|namaste|namaskar|good\s*(morning|afternoon|evening|day))\b/i;
+const MENU_WORD = /\b(menu|order|ordering|catalog|catalogue|price\s*list)\b/i;
 
 // Writes to the columns migrate_v11 adds (VAT per product, receipts). On a
 // database without them the order goes through all the same, just without
 // those details, and the log says why, once.
 let v11Warned = false;
-async function bestEffortV11(sql: string, params: any[]) {
+async function bestEffortV11(sql: string, params: any[]): Promise<boolean> {
   try {
     await pool.query(sql, params);
+    return true;
   } catch (e: any) {
     if (!v11Warned) console.error('⚠️ VAT per product and receipts not saved (has migrate_v11 run?):', e.message);
     v11Warned = true;
+    return false;
   }
 }
 
@@ -72,7 +81,7 @@ async function clearPause(customerId: number) {
   );
 }
 
-type CartItem = { product_id: number; name: string; unit: string; price: number; qty: number };
+export type CartItem = { product_id: number; name: string; unit: string; price: number; qty: number };
 type BotState = {
   cart: CartItem[];
   pending: Omit<CartItem, 'qty'> | null;
@@ -1203,7 +1212,7 @@ async function showDetails(ctx: BotContext, data: BotState, id: number) {
 }
 
 // "hi", "menu please", "can I see the menu": nothing but asking for it.
-const ASKING = new Set(('hi hii hiii hello hey heya hiya yo namaste namaskar menu order start catalog catalogue good morning ' +
+const ASKING = new Set(('hi hii hiii hello helo hallo hey heya hiya yo namaste namaskar menu order start catalog catalogue good morning day ' +
   'afternoon evening please pls plz there again show me send your the full price list can i see a have look at our you').split(' '));
 function justAsking(text: string) {
   const ws = text.toLowerCase().replace(/[^a-z\s]/g, ' ').split(/\s+/).filter(Boolean);
@@ -1226,7 +1235,7 @@ function normaliseTap(message: any): any {
 // ── money + the printed price list ──────────────────────────
 // The price list (menuCard) sits between triple backticks, which
 // WhatsApp shows in a monospace font, so its prices line up.
-const money = (n: number) => '\u00A3' + Number(n || 0).toFixed(2);
+export const money = (n: number) => '\u00A3' + Number(n || 0).toFixed(2);
 
 function cartTotal(cart: CartItem[]) {
   return cart.reduce((s, c) => s + c.qty * c.price, 0);
@@ -1287,7 +1296,7 @@ function inclText(price: BasketPrice) {
 // that's the default, so nobody's bot changes until they choose to.
 // Sums are done in whole pence: 0.1 + 0.2 isn't 0.3 in floating
 // point, and "add £0.00 more" is not a message to send a customer.
-type OrderRules = {
+export type OrderRules = {
   min_order: number; delivery_fee: number; free_over: number | null;
   vat_rate: number | null;   // the shop's rate: null = not VAT registered; else 0, 5 or 20
   vat_inclusive: boolean;    // prices already include VAT (else it's added)
@@ -1307,7 +1316,7 @@ const ukRate = (v: any): number | null =>
 // migrate_v11 (then every product takes the shop's rate).
 let vatWarned = false;
 let productVatWarned = false;
-async function getOrderRules(merchantId: number): Promise<OrderRules> {
+export async function getOrderRules(merchantId: number): Promise<OrderRules> {
   const rules: OrderRules = { ...NO_RULES, ...(await deliveryRules(merchantId)), product_vat: {}, vat_rates_used: [] };
   try {
     const [rows]: any = await pool.query('SELECT vat_rate, prices_include_vat FROM merchants WHERE id = ?', [merchantId]);
@@ -1371,7 +1380,7 @@ const pence = (n: number) => Math.round(Number(n || 0) * 100);
 // the delivery charge that goes with them, and the VAT on the two.
 export type VatLine = { rate: number; items: number; delivery: number; vat: number };
 
-type BasketPrice = {
+export type BasketPrice = {
   subtotal: number;       // items only, £, as the shop prices them
   delivery: number;       // £ charged for delivery (0 when free or off)
   vat: number;            // £ VAT in the total (added on top, or included), all rates
@@ -1546,7 +1555,7 @@ const ADDRESS_WAIT_MS = 30 * 60 * 1000; // after this, typing is just chatting a
 const BACK_TO_BASKET = { id: 'menu:basket', title: '🧺 Back to basket' };
 
 // One tidy line with the postcode in capitals: "Flat 2, 12 High St, London E1 6AN".
-function tidyAddress(text: string) {
+export function tidyAddress(text: string) {
   let address = text.replace(/\s*\n+\s*/g, ', ').replace(/\s{2,}/g, ' ').replace(/(,\s*)+,/g, ',').trim().slice(0, 300);
   const m = address.match(POSTCODE);
   if (m) address = address.replace(m[0], `${m[1]} ${m[2]}`.toUpperCase());
@@ -1657,20 +1666,29 @@ async function placeOrder(ctx: BotContext, data: BotState) {
   await setState(ctx.customerId, 'IDLE', { cart: [], pending: null, queue: [] });
 }
 
-// false when it wasn't placed: something in the basket ran out while the
-// customer was checking out (then they see the basket again, fixed).
-async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules,
-                           where: { address: string | null; pin: string | null } = { address: null, pin: null }): Promise<boolean> {
+// What saveOrder made: the order, its sums, its Pay link and receipt key.
+export type SavedOrder = {
+  id: number; orderNo: string; price: BasketPrice; total: number;
+  link: { id: string; url: string } | null;   // Stripe checkout, when the shop takes cards
+  receiptToken: string | null;                // the key to /receipt/… and /pay/… (migrate_v11)
+  counted: number;                            // how many items came off stock counts
+};
+
+// The order itself, the same for the bot and for orders the shop takes by
+// phone (phoneOrders.ts): stock, sums, VAT, its lines, the receipt key,
+// where it goes, and the Pay link. { left } instead when something in it
+// has run out (then nothing is saved, and left says what there is).
+export async function saveOrder(merchantId: number, customerId: number, customerPhone: string,
+                                cart: CartItem[], rules: OrderRules,
+                                where: { address: string | null; pin: string | null },
+                                source: 'phone' | null = null): Promise<{ order: SavedOrder } | { left: Map<number, number> }> {
   // Counted items come off their counts first, all together, so two
   // customers can never both buy the last one.
-  const held = await takeStock(ctx.merchantId, data.cart.map(c => ({ product_id: c.product_id, qty: c.qty })));
-  if (!held.ok) {
-    await fitBasket(ctx, data, held.left, rules);
-    return false;
-  }
-  const price = priceBasket(data.cart, rules);
+  const held = await takeStock(merchantId, cart.map(c => ({ product_id: c.product_id, qty: c.qty })));
+  if (!held.ok) return { left: held.left };
+  const price = priceBasket(cart, rules);
   const total = price.total; // items + delivery: what the customer pays
-  const orderNo = `WZ${ctx.merchantId}-${Date.now().toString(36).toUpperCase()}`;
+  const orderNo = `WZ${merchantId}-${Date.now().toString(36).toUpperCase()}`;
 
   // Taken but not yet written on an order line: goes back if saving fails.
   const owed = new Map(held.taken);
@@ -1679,12 +1697,20 @@ async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules,
     const [orderResult]: any = await pool.query(
       `INSERT INTO orders (merchant_id, customer_id, order_no, total_amount, status, payment_status)
        VALUES (?, ?, ?, ?, ?, ?)`,
-      [ctx.merchantId, ctx.customerId, orderNo, total, 'received', 'unpaid']
+      [merchantId, customerId, orderNo, total, 'received', 'unpaid']
     );
     orderId = orderResult.insertId;
   } catch (e) {
     await giveBackStock(owed).catch(() => { /* logged by the caller's error */ });
     throw e;
+  }
+  // Taken by phone (migrate_v18, which phoneOrders.ts checks for first).
+  if (source) {
+    try {
+      await pool.query('UPDATE orders SET source = ? WHERE id = ?', [source, orderId]);
+    } catch (e: any) {
+      console.error('⚠️ Order not marked as taken by phone (has migrate_v18 run?):', e.message);
+    }
   }
 
   // Its own statement on purpose: with no delivery charge it never
@@ -1707,7 +1733,7 @@ async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules,
 
   const lineRate = (c: CartItem) => price.vatRate === null ? null : (rules.product_vat[c.product_id] ?? price.vatRate);
   try {
-    for (const item of data.cart) {
+    for (const item of cart) {
       const [ins]: any = await pool.query(
         `INSERT INTO order_items (order_id, product_id, name_snap, qty, unit_price, line_total)
          VALUES (?, ?, ?, ?, ?, ?)`,
@@ -1726,8 +1752,8 @@ async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules,
     throw e;
   }
   // The key to this order's receipt page (see receipt.ts).
-  await bestEffortV11('UPDATE orders SET receipt_token = ? WHERE id = ? AND receipt_token IS NULL',
-    [crypto.randomBytes(16).toString('base64url'), orderId]);
+  const token = crypto.randomBytes(16).toString('base64url');
+  const keyed = await bestEffortV11('UPDATE orders SET receipt_token = ? WHERE id = ? AND receipt_token IS NULL', [token, orderId]);
 
   // Where it goes, on the order and on the customer for next time. Its
   // own statements, like delivery_fee above, so an order is never lost
@@ -1735,85 +1761,356 @@ async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules,
   if (where.address || where.pin) {
     try {
       await pool.query('UPDATE orders SET delivery_address = ?, delivery_pin = ? WHERE id = ?', [where.address, where.pin, orderId]);
-      await pool.query('UPDATE customers SET delivery_address = ?, delivery_pin = ? WHERE id = ?', [where.address, where.pin, ctx.customerId]);
+      await pool.query('UPDATE customers SET delivery_address = ?, delivery_pin = ? WHERE id = ?', [where.address, where.pin, customerId]);
     } catch (e: any) {
       console.error('⚠️ Delivery address not saved (has migrate_v9 run?):', e.message);
     }
   }
-  const deliverTo = where.address ? `\n\n📍 *Deliver to:* ${where.address}` : '';
 
   // ── Payment link (Stripe) — delivery is its own line at checkout ──
   // VAT added on top is a line of its own too, one per rate, so Stripe
   // charges the same total the customer was shown. (VAT already in the
   // prices is in them.)
-  const payItems = data.cart.map(c => ({ name: c.name, qty: c.qty, price: c.price }));
+  const payItems = cart.map(c => ({ name: c.name, qty: c.qty, price: c.price }));
   if (price.delivery > 0) payItems.push({ name: 'Delivery', qty: 1, price: price.delivery });
   if (!price.vatIncluded) {
     for (const l of price.vatLines) if (l.vat > 0) payItems.push({ name: `VAT (${l.rate}%)`, qty: 1, price: l.vat });
   }
-  const link = await createCheckoutForMerchant(ctx.merchantId, {
+  const link = await createCheckoutForMerchant(merchantId, {
     orderNo, orderId,
     items: payItems,
-    customerPhone: ctx.customerPhone,
+    customerPhone,
   });
+  if (link) await pool.query('UPDATE orders SET payment_ref = ? WHERE id = ?', [link.id, orderId]);
+  const counted = [...held.taken.values()].reduce((a, b) => a + b, 0);
+  return { order: { id: orderId, orderNo, price, total, link, receiptToken: keyed ? token : null, counted } };
+}
 
+// The order on WhatsApp: a "Pay £X" button when the shop takes cards (the
+// link as plain text if WhatsApp won't take the button), otherwise the
+// order confirmed. intro is a line above it (phone orders). Returns what
+// to log in the chat.
+export async function sendOrderMessage(o: {
+  channel: Channel; merchantId: number; to: string; order: SavedOrder; cart: CartItem[];
+  address: string | null; payUrl: string | null; intro?: string;
+  log: (text: string, wamid: string | null) => Promise<void>;
+}): Promise<{ wamid: string | null; logText: string }> {
+  const { order, cart, price } = { order: o.order, cart: o.cart, price: o.order.price };
+  const deliverTo = o.address ? `\n\n📍 *Deliver to:* ${o.address}` : '';
+  const intro = o.intro ? `${o.intro}\n\n` : '';
   let wamid: string | null = null;
   let logText: string;
-  if (link) {
-    await pool.query('UPDATE orders SET payment_ref = ? WHERE id = ?', [link.id, orderId]);
+  if (o.payUrl) {
     // A "Pay £X" button instead of a long link. If WhatsApp won't take
     // the button for any reason, the link goes out as plain text.
     const body = fitted(n =>
-      `${itemLines(data.cart, n)}\n\n${totalsLines(price, 'To pay')}${deliverTo}\n\n` +
+      `${intro}${itemLines(cart, n)}\n\n${totalsLines(price, 'To pay')}${deliverTo}\n\n` +
       `Your order is confirmed as soon as payment goes through.`);
-    logText = `🧾 *Order ${orderNo}*\n\n${body}\n\n💳 Pay here: ${link.url}`;
+    logText = `🧾 *Order ${order.orderNo}*\n\n${body}\n\n💳 Pay here: ${o.payUrl}`;
     const asText = logText;
     let sent = false;
     try {
-      wamid = await sendCtaUrl(ctx.channel, ctx.customerPhone, {
-        header: `🧾 Order ${orderNo}`,
+      wamid = await sendCtaUrl(o.channel, o.to, {
+        header: `🧾 Order ${order.orderNo}`,
         body,
         footer: 'Secure payment by Stripe',
-        buttonText: `💳 Pay ${money(total)}`,
-        url: link.url,
+        buttonText: `💳 Pay ${money(order.total)}`,
+        url: o.payUrl,
       });
       sent = true;
-      keepFallback(wamid, `[merchant ${ctx.merchantId}] The Pay button for ${orderNo}`, async () => {
-        await ctx.logOutbound(asText, await sendText(ctx.channel, ctx.customerPhone, asText));
+      keepFallback(wamid, `[merchant ${o.merchantId}] The Pay button for ${order.orderNo}`, async () => {
+        await o.log(asText, await sendText(o.channel, o.to, asText));
       });
     } catch (e: any) {
       console.error('❌ Pay button failed, sending the link as text:', e.message);
     }
-    if (!sent) wamid = await sendText(ctx.channel, ctx.customerPhone, logText);
+    if (!sent) wamid = await sendText(o.channel, o.to, logText);
   } else {
     logText =
-      `✅ *Order confirmed*\nOrder no: *${orderNo}*\n\n` +
-      `${itemLines(data.cart)}\n\n${totalsLines(price)}${deliverTo}\n\n` +
+      `✅ *Order confirmed*\nOrder no: *${order.orderNo}*\n\n${intro}` +
+      `${itemLines(cart)}\n\n${totalsLines(price)}${deliverTo}\n\n` +
       `We’ll keep you posted as it’s prepared. Thank you!`;
-    wamid = await sendText(ctx.channel, ctx.customerPhone, logText);
+    wamid = await sendText(o.channel, o.to, logText);
   }
-  await ctx.logOutbound(logText, wamid);
+  return { wamid, logText };
+}
 
-  // Tell the merchant's dashboard, instantly.
-  ctx.emit('order:new', {
-    id: orderId, order_no: orderNo, customer_id: ctx.customerId,
-    total_amount: total, delivery_fee: price.delivery,
+// A saved order's sums, the way the bot shows them (Track order, phone
+// orders sent again). Whether delivery was free isn't kept, so a free
+// delivery simply has no line.
+export function orderPrice(o: any, cart: CartItem[]): BasketPrice {
+  const subtotal = cart.reduce((s, c) => s + c.qty * c.price, 0);
+  const vatLines = vatLinesOf(o, subtotal);
+  return {
+    subtotal, delivery: Number(o.delivery_fee) || 0, vat: Number(o.vat_amount) || 0,
+    vatRate: vatLines.length ? vatLines[0].rate : null,
+    vatIncluded: o.vat_included === null || o.vat_included === undefined ? true : Number(o.vat_included) === 1,
+    vatLines, total: Number(o.total_amount), meetsMinimum: true, shortfall: 0, freeDelivery: false, toFreeDelivery: 0,
+  };
+}
+
+// What the dashboard is told about a new order (order:new).
+export function orderEvent(order: SavedOrder, customerId: number, cart: CartItem[],
+                           where: { address: string | null; pin: string | null }, source: 'phone' | null = null) {
+  const price = order.price;
+  return {
+    id: order.id, order_no: order.orderNo, customer_id: customerId,
+    total_amount: order.total, delivery_fee: price.delivery,
     vat_rate: price.vatLines.length === 1 ? price.vatLines[0].rate : null, vat_amount: price.vat, vat_included: price.vatIncluded,
     vat_lines: price.vatLines,
     status: 'received', payment_status: 'unpaid',
-    payment_link: link?.url || null,
+    payment_link: order.link?.url || null,
     delivery_address: where.address, delivery_pin: where.pin,
-    items: data.cart,
-  });
+    items: cart,
+    ...(source ? { source } : {}),
+  };
+}
 
-  // The log names the postcode only; the full address stays in the database.
-  const incl = inclText(price);
-  const pc = where.address?.match(POSTCODE);
-  const to = pc ? ` · to ${`${pc[1]} ${pc[2]}`.toUpperCase()}` : where.address ? ' · address given' : ' · no address';
-  const counted = [...held.taken.values()].reduce((a, b) => a + b, 0);
-  console.log(`🧾 [merchant ${ctx.merchantId}] ORDER ${orderNo} — ${money(total)}${incl} (${data.cart.length} items)${link ? ' + payment link' : ''}${to}` +
-    (counted ? ` · ${counted} off stock` : ''));
+// The log line for a new order. It names the postcode only; the full
+// address stays in the database.
+export function orderLog(what: string, merchantId: number, order: SavedOrder, cart: CartItem[], address: string | null) {
+  const pc = address?.match(POSTCODE);
+  const to = pc ? ` · to ${`${pc[1]} ${pc[2]}`.toUpperCase()}` : address ? ' · address given' : ' · no address';
+  return `[merchant ${merchantId}] ${what} ${order.orderNo} — ${money(order.total)}${inclText(order.price)} (${cart.length} items)` +
+    `${order.link ? ' + payment link' : ''}${to}${order.counted ? ` · ${order.counted} off stock` : ''}`;
+}
+
+// false when it wasn't placed: something in the basket ran out while the
+// customer was checking out (then they see the basket again, fixed).
+async function createOrder(ctx: BotContext, data: BotState, rules: OrderRules,
+                           where: { address: string | null; pin: string | null } = { address: null, pin: null }): Promise<boolean> {
+  const saved = await saveOrder(ctx.merchantId, ctx.customerId, ctx.customerPhone, data.cart, rules, where);
+  if ('left' in saved) {
+    await fitBasket(ctx, data, saved.left, rules);
+    return false;
+  }
+  const order = saved.order;
+  const { wamid, logText } = await sendOrderMessage({
+    channel: ctx.channel, merchantId: ctx.merchantId, to: ctx.customerPhone, order, cart: data.cart,
+    address: where.address, payUrl: order.link?.url || null, log: ctx.logOutbound,
+  });
+  await ctx.logOutbound(logText, wamid);
+
+  // Tell the merchant's dashboard, instantly.
+  ctx.emit('order:new', orderEvent(order, ctx.customerId, data.cart, where));
+  console.log(`🧾 ${orderLog('ORDER', ctx.merchantId, order, data.cart, where.address)}`);
   return true;
+}
+
+// ── The welcome (migrate_v18): Book new order, Track order, Other queries ──
+const WELCOME_BUTTONS = [
+  { id: 'w:order', title: '🛍️ Book new order' },
+  { id: 'w:track', title: '📦 Track order' },
+  { id: 'w:help', title: '💬 Other queries' },
+];
+const CHAT_PAUSE_MINUTES = Number(process.env.CHAT_PAUSE_MINUTES || 120);
+
+// The shop's logo above its own words and the three buttons. If WhatsApp
+// can't show the logo, the same message goes without it.
+async function sendWelcome(ctx: BotContext, w: WelcomeSettings) {
+  const info = await shopInfo(ctx.merchantId);
+  const body = clip(fillWelcome(w.message || DEFAULT_WELCOME, info.name, firstName(ctx.customerName)), 1024);
+  const logText = `${body}\n${WELCOME_BUTTONS.map(b => `[${b.title}]`).join(' ')}`;
+  const photo = info.logo ? bannerPhoto(info.logo) : null;
+  let wamid: string | null = null;
+  if (photo) {
+    try {
+      wamid = await sendButtons(ctx.channel, ctx.customerPhone, body, WELCOME_BUTTONS, { header: { link: photo } });
+      keepFallback(wamid, `[merchant ${ctx.merchantId}] The welcome with the logo`, async () => {
+        await ctx.logOutbound(logText, await sendButtons(ctx.channel, ctx.customerPhone, body, WELCOME_BUTTONS));
+      });
+    } catch (e: any) {
+      console.error('❌ Welcome with the logo failed, sending it without:', e.message);
+    }
+  }
+  if (!wamid) wamid = await sendButtons(ctx.channel, ctx.customerPhone, body, WELCOME_BUTTONS);
+  await ctx.logOutbound(logText, wamid);
+  console.log(`👋 [merchant ${ctx.merchantId}] welcome sent${photo ? ' with the logo' : ''}`);
+}
+
+// "hi" and the like → the welcome (when the shop has it); "menu",
+// "order"… → the menu. false: neither (ordinary chat), as before.
+async function greet(ctx: BotContext, data: BotState, text: string): Promise<boolean> {
+  const w = HELLO.test(text) && !MENU_WORD.test(text) ? await welcomeWanted(ctx.merchantId) : null;
+  if (!w && !GREETING.test(text)) return false;
+  // State first: a one-product shop's menu is a quantity question,
+  // and that sets the state itself.
+  data.pending = null;
+  data.queue = [];
+  await setState(ctx.customerId, data.cart.length > 0 ? 'CART' : 'IDLE', data);
+  if (w) await sendWelcome(ctx, w);
+  else await sendMenu(ctx, data, 1, true);
+  return true;
+}
+
+// ── Track order ─────────────────────────────────────────────
+// The customer's own orders only: found by their WhatsApp number (orders
+// the shop took by phone too), or by an order number they type, which
+// must be one of theirs.
+const ORDER_NO = /\bWZ\d+-[A-Z0-9]{4,12}\b/i;
+const TRACK = /^(please\s+)?(track(ing)?(\s+(my\s+)?orders?)?|(my\s+)?orders?\s+status|status(\s+of\s+my\s+orders?)?|my\s+orders?|order\s+update|any\s+update)(\s+please)?[\s?!.]*$/i;
+const WHERE = /^((hi+|hello|hey)[\s,!.]+)?where('?s|\s+is)\s+my\s+(order|food|delivery|parcel)\b/i;
+const TRACK_DAYS = 30;
+const when = (d: any) => new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Europe/London', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+}).format(new Date(d));
+const ORDER_FIELDS = 'id, order_no, status, payment_status, payment_ref, total_amount, created_at';
+
+function trackWanted(text: string) {
+  const t = text.trim();
+  return ORDER_NO.test(t) || TRACK.test(t) || WHERE.test(t);
+}
+
+// Where an order is, step by step.
+function orderSteps(o: any): string {
+  if (o.status === 'cancelled') {
+    return o.payment_status === 'paid' ? '❌ Cancelled by the shop. As you’ve paid, the shop will refund you.' : '❌ Cancelled by the shop.';
+  }
+  const paid = o.payment_status === 'paid';
+  const done = ['fulfilled', 'closed'].includes(o.status);
+  const lines = ['✅ Order received'];
+  if (o.payment_ref || paid) lines.push(paid ? '✅ Paid' : '⏳ Waiting for payment');
+  lines.push(done ? '✅ Prepared' : o.status === 'processing' ? '⏳ Being prepared' : '◻️ Being prepared');
+  lines.push(done ? '✅ Fulfilled' : '◻️ Fulfilled');
+  return lines.join('\n');
+}
+function stepWord(o: any): string {
+  if (o.status === 'cancelled') return 'Cancelled';
+  if (o.payment_ref && o.payment_status !== 'paid') return 'Waiting for payment';
+  return ({ received: 'Received', processing: 'Being prepared', fulfilled: 'Fulfilled', closed: 'Fulfilled' } as any)[o.status] || 'Received';
+}
+
+const BOOK_OR_HELP = [WELCOME_BUTTONS[0], WELCOME_BUTTONS[2]];
+
+// One order: its lines, total and where it is. Unpaid with a Pay button
+// (a fresh payment page every time, see /pay in phoneOrders.ts); otherwise
+// Book new order and Other queries.
+async function sendOrderStatus(ctx: BotContext, o: any) {
+  const [items]: any = await pool.query('SELECT name_snap, qty, unit_price, line_total FROM order_items WHERE order_id = ? ORDER BY id', [o.id]);
+  const cart: CartItem[] = items.map((it: any) => ({ product_id: 0, name: it.name_snap, unit: '', price: Number(it.unit_price), qty: Number(it.qty) }));
+  const total = Number(o.total_amount);
+  // Delivery and VAT as on the order message (best effort: an older
+  // database gives just the total).
+  let sums = `*Total: ${money(total)}*`;
+  try {
+    const [x]: any = await pool.query('SELECT total_amount, delivery_fee, vat_rate, vat_amount, vat_included, vat_breakdown FROM orders WHERE id = ?', [o.id]);
+    if (x.length) sums = totalsLines(orderPrice(x[0], cart));
+  } catch { /* before migrate_v11 */ }
+  const body = fitted(n => `Placed ${when(o.created_at)}\n\n${itemLines(cart, n)}\n\n${sums}\n\n${orderSteps(o)}`);
+  const header = `📦 Order ${o.order_no}`;
+  let token: string | null = null;
+  if (o.payment_ref && o.payment_status !== 'paid' && o.status !== 'cancelled' && publicBase()) {
+    try {
+      const [t]: any = await pool.query('SELECT receipt_token FROM orders WHERE id = ?', [o.id]);
+      token = t[0]?.receipt_token || null;
+    } catch { token = null; /* no migrate_v11: no Pay button here */ }
+  }
+  let wamid: string | null = null;
+  let logText = `*${header}*\n${body}`;
+  if (token) {
+    const url = `${publicBase()}/pay/${token}`;
+    logText += `\n\n💳 Pay here: ${url}`;
+    const asText = logText;
+    try {
+      wamid = await sendCtaUrl(ctx.channel, ctx.customerPhone, { header, body, footer: 'Secure payment by Stripe', buttonText: `💳 Pay ${money(total)}`, url });
+      keepFallback(wamid, `[merchant ${ctx.merchantId}] The Pay button for ${o.order_no}`, async () => {
+        await ctx.logOutbound(asText, await sendText(ctx.channel, ctx.customerPhone, asText));
+      });
+    } catch (e: any) {
+      console.error('❌ Pay button failed, sending the link as text:', e.message);
+      wamid = await sendText(ctx.channel, ctx.customerPhone, asText);
+    }
+  } else {
+    wamid = await sendButtons(ctx.channel, ctx.customerPhone, body, BOOK_OR_HELP, { header });
+    logText += `\n${BOOK_OR_HELP.map(b => `[${b.title}]`).join(' ')}`;
+  }
+  await ctx.logOutbound(logText, wamid);
+}
+
+// No order number: their one order on the go, straight away; several, a
+// list to pick from; none on the go, their recent ones.
+async function trackOrders(ctx: BotContext, typed = '') {
+  const no = typed.match(ORDER_NO)?.[0]?.toUpperCase();
+  if (no) {
+    const [r]: any = await pool.query(`SELECT ${ORDER_FIELDS} FROM orders WHERE merchant_id = ? AND customer_id = ? AND order_no = ?`,
+      [ctx.merchantId, ctx.customerId, no]);
+    if (r.length) { await sendOrderStatus(ctx, r[0]); return; }
+    const msg = `I can’t find order *${no}* for this WhatsApp number. Tap 📦 Track order to see your orders.`;
+    const btns = [WELCOME_BUTTONS[1], WELCOME_BUTTONS[2]];
+    await ctx.logOutbound(`${msg}\n${btns.map(b => `[${b.title}]`).join(' ')}`, await sendButtons(ctx.channel, ctx.customerPhone, msg, btns));
+    return;
+  }
+  const [rows]: any = await pool.query(
+    `SELECT ${ORDER_FIELDS} FROM orders
+     WHERE merchant_id = ? AND customer_id = ? AND created_at > NOW() - INTERVAL ${TRACK_DAYS} DAY
+     ORDER BY created_at DESC, id DESC LIMIT 10`,
+    [ctx.merchantId, ctx.customerId]);
+  const going = rows.filter((o: any) => ['received', 'processing'].includes(o.status));
+  const show = going.length ? going : rows;
+  if (!show.length) {
+    const msg = `You have no orders with ${(await shopInfo(ctx.merchantId)).name} in the last ${TRACK_DAYS} days. Tap 🛍️ Book new order to start one.`;
+    await ctx.logOutbound(`${msg}\n${BOOK_OR_HELP.map(b => `[${b.title}]`).join(' ')}`, await sendButtons(ctx.channel, ctx.customerPhone, msg, BOOK_OR_HELP));
+    return;
+  }
+  if (show.length === 1) { await sendOrderStatus(ctx, show[0]); return; }
+  const body = going.length ? `You have ${going.length} orders on the go. Which one would you like to check?` : 'Your recent orders. Which one would you like to check?';
+  const wamid = await sendList(ctx.channel, ctx.customerPhone, {
+    header: '📦 Your orders', body, buttonLabel: 'Choose an order', footer: 'Tap an order to see where it is',
+    sections: [{
+      title: going.length ? 'On the go' : 'Recent orders',
+      rows: show.map((o: any) => ({ id: `trk:${o.id}`, title: o.order_no, description: `${money(Number(o.total_amount))} · ${stepWord(o)} · ${when(o.created_at)}` })),
+    }],
+  });
+  await ctx.logOutbound(`[Your orders] ${show.map((o: any) => o.order_no).join(', ')}`, wamid);
+}
+
+// ── Other queries: chat with the shop, or call it ─────────
+async function sendHelp(ctx: BotContext) {
+  const info = await shopInfo(ctx.merchantId);
+  const msg = `How would you like to get in touch with ${info.name}?`;
+  const btns = [{ id: 'w:chat', title: '💬 Chat with us' }, { id: 'w:call', title: '📞 Call us' }, WELCOME_BUTTONS[0]];
+  await ctx.logOutbound(`${msg}\n${btns.map(b => `[${b.title}]`).join(' ')}`, await sendButtons(ctx.channel, ctx.customerPhone, msg, btns));
+}
+
+// The bot steps aside for a while, so the customer's question reaches the
+// shop (the dashboard shows they want to chat) without the bot answering.
+// "menu" or "hi" on its own brings the bot back.
+async function startChat(ctx: BotContext) {
+  await pauseBot(ctx.customerId, CHAT_PAUSE_MINUTES);
+  try {
+    await pool.query('UPDATE conversation_state SET human_requested_at = NOW() WHERE customer_id = ?', [ctx.customerId]);
+  } catch { /* no migrate_v18: the dashboard just has no marker */ }
+  const info = await shopInfo(ctx.merchantId);
+  const msg = `Sure! Type your question here and ${info.name} will reply as soon as they can. 🙂\n\nTo order instead, reply *menu* any time.`;
+  await ctx.logOutbound(msg, await sendText(ctx.channel, ctx.customerPhone, msg));
+  ctx.emit('chat:wanted', { customer_id: ctx.customerId, name: ctx.customerName });
+  console.log(`💬 [merchant ${ctx.merchantId}] a customer asked to chat: the bot is quiet for them for ${CHAT_PAUSE_MINUTES} minutes`);
+}
+
+async function sendCallNumber(ctx: BotContext) {
+  const w = await welcomeSettings(ctx.merchantId);
+  const info = await shopInfo(ctx.merchantId);
+  const num = callNumberText(w?.callNumber || null, ctx.channel.display_number);
+  if (num) {
+    const msg = `📞 Call ${info.name} on ${num}\n\nTap the number to call.`;
+    await ctx.logOutbound(msg, await sendText(ctx.channel, ctx.customerPhone, msg));
+    return;
+  }
+  const msg = `Sorry, ${info.name} hasn’t added a phone number yet. Tap 💬 Chat with us and they’ll reply here.`;
+  const btns = [{ id: 'w:chat', title: '💬 Chat with us' }];
+  await ctx.logOutbound(`${msg}\n[💬 Chat with us]`, await sendButtons(ctx.channel, ctx.customerPhone, msg, btns));
+}
+
+// Did this customer ask to chat (Chat with us) in the last day? Then only
+// "menu" or a hello on its own wakes the bot, not "Hi, do you deliver…".
+async function chatRequested(customerId: number): Promise<boolean> {
+  try {
+    const [r]: any = await pool.query(
+      'SELECT 1 FROM conversation_state WHERE customer_id = ? AND human_requested_at > NOW() - INTERVAL 1 DAY', [customerId]);
+    return r.length > 0;
+  } catch {
+    return false;
+  }
 }
 
 // ── entry point: true = bot handled it, false = ordinary chat ─
@@ -1829,7 +2126,9 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
   // Returning true means "handled", which also stops server.ts from
   // sending its fallback hint. Silence has to be total to be useful.
   if (await isBotPaused(ctx.customerId)) {
-    const wakeWord = message.type === 'text' && GREETING.test((message.text?.body || '').trim());
+    const said = message.type === 'text' ? (message.text?.body || '').trim() : '';
+    const wakeWord = message.type === 'text' && GREETING.test(said) &&
+      (justAsking(said) || !(await chatRequested(ctx.customerId)));
     const midFlow  = message.type === 'interactive' ||
       (waitingForAddress && (message.type === 'text' || message.type === 'location'));
     if (!wakeWord && !midFlow) {
@@ -1904,6 +2203,14 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
       if (rowId.startsWith('sec:')) { await sendSectionCards(ctx, data, rowId.slice(4)); return true; }
       if (rowId.startsWith('secs:')) { await sendSections(ctx, data, Number(rowId.slice(5)) || 1); return true; }
       if (rowId === 'popular') { await sendPopular(ctx, data); return true; }
+      // ── an order picked from Track order's list (the customer's own only) ──
+      if (rowId.startsWith('trk:')) {
+        const [r]: any = await pool.query(`SELECT ${ORDER_FIELDS} FROM orders WHERE id = ? AND merchant_id = ? AND customer_id = ?`,
+          [Number(rowId.slice(4)) || 0, ctx.merchantId, ctx.customerId]);
+        if (r.length) await sendOrderStatus(ctx, r[0]);
+        else await trackOrders(ctx);
+        return true;
+      }
       if (rowId.startsWith('mlist:')) {
         const [, pg, ...what] = rowId.split(':');
         await listFor(ctx, data, what.join(':'), Number(pg) || 1);
@@ -1923,6 +2230,20 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
 
     if (kind === 'button_reply') {
       const btnId: string = message.interactive.button_reply?.id || '';
+
+      // ── The welcome's buttons, and Other queries' (migrate_v18) ──
+      if (btnId === 'w:order') {
+        await clearPause(ctx.customerId); // after Chat with us: they'd rather order now
+        data.pending = null;
+        data.queue = [];
+        await setState(ctx.customerId, data.cart.length > 0 ? 'CART' : 'IDLE', data);
+        await sendMenu(ctx, data, 1, false); // the welcome above already showed the logo
+        return true;
+      }
+      if (btnId === 'w:track') { await trackOrders(ctx); return true; }
+      if (btnId === 'w:help') { await sendHelp(ctx); return true; }
+      if (btnId === 'w:chat') { await startChat(ctx); return true; }
+      if (btnId === 'w:call') { await sendCallNumber(ctx); return true; }
 
       // ── On a card: 🛒 Add, or ℹ️ Details (the same, with the photo) ──
       if (btnId.startsWith('info:')) {
@@ -2058,8 +2379,10 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
     // "menu" while a quantity is being asked opens the menu; it isn't a
     // wrong answer. ("order 5" has a number in it, so that's a quantity.)
     const wantsMenu = GREETING.test(text) && !/\d/.test(text);
+    // "track", "where is my order?", or an order number (migrate_v18 or not)
+    const tracking = trackWanted(text);
 
-    if (state === 'QTY_WAIT' && data.pending && !wantsMenu) {
+    if (state === 'QTY_WAIT' && data.pending && !wantsMenu && !tracking) {
       // "2", "two", "x3": that many of it
       const q = quantityOnly(text);
       if (q) {
@@ -2081,23 +2404,20 @@ export async function handleIncomingMessage(ctx: BotContext): Promise<boolean> {
     }
 
     // Checkout: this is their address ("menu" still opens the menu).
-    if (waitingForAddress && !wantsMenu) {
+    if (waitingForAddress && !wantsMenu && !ORDER_NO.test(text)) {
       await takeAddress(ctx, data, text);
+      return true;
+    }
+
+    if (tracking) {
+      await trackOrders(ctx, text);
       return true;
     }
 
     // An order, a dish or a section, typed (new menu): "2 samosa, 1 lassi"
     if (newMenuWanted() && !justAsking(text) && await typed(ctx, data, text)) return true;
 
-    if (GREETING.test(text)) {
-      // State first: a one-product shop's menu is a quantity question,
-      // and that sets the state itself.
-      data.pending = null;
-      data.queue = [];
-      await setState(ctx.customerId, data.cart.length > 0 ? 'CART' : 'IDLE', data);
-      await sendMenu(ctx, data, 1, true);
-      return true;
-    }
+    if ((GREETING.test(text) || HELLO.test(text)) && await greet(ctx, data, text)) return true;
 
     if ((state === 'CART' || state === 'ADDR_WAIT') && data.cart.length > 0) {
       const nudge = `You have ${data.cart.length} item(s) in your basket (${money(cartTotal(data.cart))}). Tap a button above, or reply *menu* to add more.`;

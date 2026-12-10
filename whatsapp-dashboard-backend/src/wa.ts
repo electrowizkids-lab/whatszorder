@@ -105,7 +105,9 @@ async function post(channel: Channel, payload: any, version = 'v21.0'): Promise<
     // One readable, token-free line in the logs instead of a full
     // axios dump (which would leak the Bearer token into log files).
     const detail = e.response?.data?.error?.message || e.message;
-    throw new Error(`WhatsApp send failed: ${detail}`);
+    const x: any = new Error(`WhatsApp send failed: ${detail}`);
+    x.code = e.response?.data?.error?.code; // e.g. 131042: no payment method (templates.ts says it in words)
+    throw x;
   }
 }
 
@@ -309,4 +311,49 @@ export function sendCtaUrl(
       },
     },
   });
+}
+
+// ── TEMPLATE (an approved message, for outside the 24-hour window) ──
+// WhatsApp only lets a business start a conversation, or write after 24
+// hours of silence, with a template it has approved. Body values fill
+// {{1}}, {{2}}… in order; urlSuffix fills the {{1}} at the end of the
+// template's URL button. templates.ts makes the values safe to send.
+export function sendTemplate(
+  channel: Channel, to: string,
+  opts: { name: string; language: string; body: string[]; urlSuffix?: string }
+) {
+  return post(channel, {
+    to,
+    type: 'template',
+    template: {
+      name: opts.name,
+      language: { code: opts.language },
+      components: [
+        { type: 'body', parameters: opts.body.map(text => ({ type: 'text', text })) },
+        ...(opts.urlSuffix
+          ? [{ type: 'button', sub_type: 'url', index: '0', parameters: [{ type: 'text', text: opts.urlSuffix }] }]
+          : []),
+      ],
+    },
+  });
+}
+
+// ── The shop's WhatsApp account itself (its message templates) ──
+// With the shop's own token, like every message. Errors come back as one
+// readable line, never with the token in them.
+export async function wabaRequest(channel: Channel, method: 'get' | 'post', path: string, data?: any): Promise<any> {
+  const url = `https://graph.facebook.com/v21.0/${path}`;
+  const headers = { Authorization: `Bearer ${tokenFor(channel)}` };
+  try {
+    const r = method === 'get'
+      ? await axios.get(url, { params: data, headers })
+      : await axios.post(url, data, { headers: { ...headers, 'Content-Type': 'application/json' } });
+    return r.data;
+  } catch (e: any) {
+    const err = e.response?.data?.error;
+    const x: any = new Error(err?.error_user_msg || err?.message || e.message);
+    x.code = err?.code;
+    x.subcode = err?.error_subcode;
+    throw x;
+  }
 }

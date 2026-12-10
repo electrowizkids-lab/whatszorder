@@ -36,6 +36,10 @@ export const FEATURES: FeatureDef[] = [
     help: 'Each regular’s rhythm and usual basket; who is due to order, overdue or lost; new and top customers.' },
   { key: 'insights_export', group: 'Insights', def: 'off', needs: ['insights'], label: 'Insights: downloads',
     help: 'Download products, customers and orders as spreadsheet (CSV) files from the Insights page.' },
+  { key: 'welcome', group: 'WhatsApp', def: 'on', label: 'WhatsApp welcome',
+    help: '“Hi” gets the shop’s welcome with Book new order, Track order and Other queries. Off: “hi” opens the menu, as before. Track order still works when typed.' },
+  { key: 'phone_orders', group: 'WhatsApp', def: 'on', label: 'Phone orders',
+    help: 'New order on the Orders page: the shop types in an order taken by phone, and the customer gets it on WhatsApp with a Pay button, like a WhatsApp order.' },
 ];
 const DEF = new Map(FEATURES.map(f => [f.key, f]));
 export const featureLabel = (key: string) => DEF.get(key)?.label || key;

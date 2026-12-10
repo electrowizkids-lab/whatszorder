@@ -6,7 +6,7 @@
 //   RESEND_API_KEY     Resend (resend.com), over HTTPS. Works on every
 //                      Render plan. The sending address must be on a
 //                      domain verified in Resend (yanvio.com).
-//   SMTP_HOST          an ordinary mailbox, e.g. IONOS: smtp.ionos.co.uk,
+//   SMTP_HOST          an ordinary mailbox, e.g. Hostinger: smtp.hostinger.com,
 //   SMTP_USER          with the mailbox's address and password
 //   SMTP_PASS          (SMTP_PORT: 465 unless set; 587 works too).
 //                      Render's free plan blocks these ports: there,
