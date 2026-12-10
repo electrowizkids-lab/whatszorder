@@ -35,8 +35,9 @@ const SITE_NAV = [
    yanvio.com/pricing, yanvio.com/login …
    Old links with a # (yanvio.com/#signup, and #connected that Meta
    sends people back to) still work: they open the page and the
-   address is tidied to the new form. public/.htaccess makes IONOS
-   serve the site for these addresses when they're typed in.
+   address is tidied to the new form. public/.htaccess makes the web
+   server (Hostinger) serve the site for these addresses when they're
+   typed in.
    ═══════════════════════════════════════════════════════════ */
 const PAGES = ['about', 'services', 'pricing', 'clients', 'contact', 'privacy', 'terms',
   'signup', 'login', 'connected', 'connect-failed'];
@@ -839,7 +840,7 @@ function PrivacyPage() {
     <section className="sec" style={{ maxWidth: 780 }}>
       <div style={{ background: 'var(--amber-soft)', border: '1px solid #F3E2C0', borderRadius: 12,
         padding: '13px 16px', fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.6, marginBottom: 30 }}>
-        <b style={{ color: 'var(--ink)' }}>Last updated:</b> 6 December 2026 &nbsp;·&nbsp;
+        <b style={{ color: 'var(--ink)' }}>Last updated:</b> 10 December 2026 &nbsp;·&nbsp;
         <b style={{ color: 'var(--ink)' }}>Data controller:</b> YANVIO LTD, company number 17382620
       </div>
 
@@ -907,8 +908,8 @@ function PrivacyPage() {
             <Row a="Render" b="Hosts the application servers." />
             <Row a="Aiven" b="Hosts the database." />
             <Row a="Cloudinary" b="Stores product photographs uploaded by merchants." />
-            <Row a="IONOS" b="Hosts the website." />
-            <Row a="Email services" b="Deliver the messages you send through our Contact page to our inbox." />
+            <Row a="Hostinger" b="Hosts our website and our email inbox." />
+            <Row a="Resend" b="Delivers the messages you send through our Contact page to our inbox." />
           </tbody>
         </table>
         <br />

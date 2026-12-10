@@ -176,8 +176,8 @@ function EmailSetup({ d, call }) {
         <details className="ye-how" open={!e.ready}>
           <summary>How to switch email on, or change it</summary>
           <ol>
-            <li><b>Resend</b> (works on any Render plan): verify yanvio.com at resend.com, then add <code>RESEND_API_KEY</code> and <code>MAIL_FROM</code> (for example <code>Yanvio website &lt;website@yanvio.com&gt;</code>) on Render.</li>
-            <li><b>Your IONOS mailbox</b> (paid Render plans only, as the free plan blocks email ports): add <code>SMTP_HOST</code> = <code>smtp.ionos.co.uk</code>, <code>SMTP_PORT</code> = <code>465</code>, <code>SMTP_USER</code> = the full mailbox address and <code>SMTP_PASS</code> on Render.</li>
+            <li><b>Resend</b> (works on any Render plan): verify yanvio.com at resend.com, then add <code>RESEND_API_KEY</code> and <code>MAIL_FROM</code> (for example <code>Yanvio website &lt;info@yanvio.com&gt;</code>) on Render.</li>
+            <li><b>Your Hostinger mailbox</b> (paid Render plans only, as the free plan blocks email ports): add <code>SMTP_HOST</code> = <code>smtp.hostinger.com</code>, <code>SMTP_PORT</code> = <code>465</code>, <code>SMTP_USER</code> = <code>info@yanvio.com</code> and <code>SMTP_PASS</code> (that mailbox's password) on Render.</li>
             <li><code>CONTACT_TO</code> on Render changes who gets the emails (several addresses: separate them with commas).</li>
           </ol>
           <div style={{ marginTop: 8 }}>Render restarts the server when you save, and the change works straight away. Then press Send a test email.</div>
