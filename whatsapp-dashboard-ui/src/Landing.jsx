@@ -755,7 +755,31 @@ function ServicesPage({ go }) {
         </div>
       </section>
 
-      <section className="sec" style={{ paddingTop: 0 }}>
+      {/* Chatbots the team builds for other businesses */}
+      <div className="band" id="chatbots" style={{ borderRadius: 18 }}>
+        <div style={{ padding: '0 28px' }}>
+          <div style={{ fontSize: 12, fontWeight: 800, letterSpacing: '.14em', textTransform: 'uppercase', color: 'var(--amber)' }}>
+            Chatbots, made for you
+          </div>
+          <h2 className="dsp" style={{ color: '#fff', fontSize: 'clamp(24px,3.2vw,33px)', margin: '12px 0 0', fontWeight: 800 }}>
+            We also build chatbots for businesses
+          </h2>
+          <p>Not every business takes orders. Our team designs and builds a chatbot around the way yours works, on WhatsApp, so customers get answers at any time of day and your team steps in when a person is needed.</p>
+          <div className="botlist">
+            {[
+              ['Answers questions, day and night', 'Opening hours, prices, delivery areas, what’s in stock: the questions your team is asked all day.'],
+              ['Takes bookings and enquiries', 'Appointments, quotes and call-backs, taken in the chat and sent straight to you.'],
+              ['Keeps customers in the loop', 'Confirmations, reminders and updates, sent the moment something changes.'],
+              ['Hands over to your team', 'One tap passes the chat to a person, with the whole conversation in front of them.'],
+            ].map(([h, p]) => (
+              <div key={h}><h3 className="dsp"><span>✓</span>{h}</h3><p>{p}</p></div>
+            ))}
+          </div>
+          <button className="bigbtn amber" onClick={() => go('contact')}>Tell us what you need</button>
+        </div>
+      </div>
+
+      <section className="sec">
         <div className="kick">Rise to the top</div>
         <h2 className="dsp">Increase sales</h2>
         <div className="vals">
@@ -1930,6 +1954,12 @@ const CSS = `
   background-image:repeating-linear-gradient(180deg,rgba(0,0,0,0) 0 26px,rgba(0,0,0,.14) 26px 28px)}
 .sf .band h2{letter-spacing:-.025em;line-height:1.1}
 .band p{color:rgba(255,248,236,.86);font-size:16.5px;margin-top:12px;max-width:56ch;line-height:1.6}
+/* Services: the chatbots the team builds */
+.botlist{display:grid;grid-template-columns:1fr 1fr;gap:0 44px;margin-top:24px;max-width:900px}
+.botlist>div{border-top:2px dotted rgba(255,248,236,.3);padding:16px 0}
+.sf .botlist h3{font-size:19px;font-weight:700;color:#FFF8EC;display:flex;gap:10px;align-items:baseline;line-height:1.3}
+.botlist h3 span{color:var(--amber)}
+.band .botlist p{font-size:15.5px;margin-top:6px;padding-left:24px}
 
 .tags{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
 .tags span{padding:10px 18px;border-radius:999px;background:rgba(255,255,255,.13);font-size:15px;font-weight:600}
@@ -2016,12 +2046,12 @@ const CSS = `
   .hs-login-bar{display:inline-flex;align-items:center;margin-left:auto;min-height:44px}
   .burger{display:grid}
   .hs-loginpage{grid-template-columns:1fr;gap:30px;padding:22px 0 64px}
-  .three,.inc,.vals,.split,.sffoot{grid-template-columns:1fr}
+  .three,.inc,.vals,.split,.sffoot,.botlist{grid-template-columns:1fr}
   .sec{padding:52px 0}
   .hs-qa{grid-template-columns:1fr}
 }
 @media (min-width:620px) and (max-width:900px){
-  .three,.inc,.vals,.sffoot{grid-template-columns:1fr 1fr}
+  .three,.inc,.vals,.sffoot,.botlist{grid-template-columns:1fr 1fr}
   .three .c:last-child:nth-child(odd),
   .inc .r:last-child:nth-child(odd){grid-column:1 / -1}
 }
